@@ -1,0 +1,660 @@
+import { degradedSources } from "./lib/source-attempts.js";
+import {
+  computeEffectiveRunway,
+  computeWindowPace,
+  summarizeEffectivePace,
+  summarizeEffectiveSelection,
+} from "./pace.js";
+import type {
+  BoundConflict,
+  EffectiveAvailability,
+  ProviderQuota,
+  QuotaSemantics,
+  QuotaWindow,
+} from "./types.js";
+
+export function markAgyStaleIfExpiredReset(
+  provider: ProviderQuota,
+  nowMs = Date.now(),
+): ProviderQuota {
+  const hasExpired = provider.windows.some((w) => {
+    if (!w.resetsAt) return false;
+    const ms = Date.parse(w.resetsAt);
+    return Number.isFinite(ms) && ms <= nowMs;
+  });
+  if (
+    hasExpired &&
+    (!provider.state.stale || provider.state.status !== "stale")
+  ) {
+    return {
+      ...provider,
+      state: {
+        ...provider.state,
+        status: "stale",
+        stale: true,
+      },
+    };
+  }
+  return provider;
+}
+
+export function withQuotaSemantics(
+  provider: ProviderQuota,
+  generatedAt: string,
+): ProviderQuota {
+  if (provider.provider === "agy") {
+    provider = markAgyStaleIfExpiredReset(provider, Date.parse(generatedAt));
+  }
+  const windows = provider.windows.map((window) => ({
+    ...window,
+    pace: computeWindowPace(window, generatedAt, {
+      stale: provider.state.stale,
+    }),
+  }));
+  const withWindows = { ...provider, windows };
+  const semantics = semanticsFor(withWindows, generatedAt);
+  return {
+    ...withWindows,
+    state: { ...provider.state, ...supersededSources(provider) },
+    quotaSemantics: provider.state.stale
+      ? staleSemantics(semantics)
+      : semantics,
+  };
+}
+
+/**
+ * Name the sources a working sibling superseded. Only a fresh reading can
+ * supersede anything: when nothing worked, `state.error` and the report status
+ * already carry the auth problem, and repeating every source there would bury
+ * it rather than make it visible.
+ */
+function supersededSources(
+  provider: ProviderQuota,
+): Pick<ProviderQuota["state"], "degradedSources"> {
+  if (provider.state.stale || provider.state.status !== "fresh") return {};
+  const degraded = degradedSources(provider.attempts);
+  return degraded.length > 0 ? { degradedSources: degraded } : {};
+}
+
+function staleSemantics(semantics: QuotaSemantics): QuotaSemantics {
+  return {
+    status: semantics.status === "partial" ? "partial" : "unknown",
+    description:
+      "The raw quota windows are stale diagnostic data, so effective remaining is unknown until the provider refreshes successfully.",
+    effectiveAvailability: semantics.effectiveAvailability.map(
+      ({ scope, boundedBy, pace }) => ({
+        scope,
+        status: "unknown",
+        boundedBy,
+        runway: {
+          status: "unknown" as const,
+          ...(boundedBy.length > 0 ? { unmeasurableWindowIds: boundedBy } : {}),
+        },
+        selection: {
+          status: "unknown" as const,
+          ...(boundedBy.length > 0 ? { unmeasurableWindowIds: boundedBy } : {}),
+        },
+        ...(pace
+          ? {
+              pace: {
+                status: "unknown" as const,
+                ...(pace.unknownWindowIds
+                  ? { unknownWindowIds: pace.unknownWindowIds }
+                  : boundedBy.length > 0
+                    ? { unknownWindowIds: boundedBy }
+                    : {}),
+              },
+            }
+          : boundedBy.length > 0
+            ? {
+                pace: {
+                  status: "unknown" as const,
+                  unknownWindowIds: boundedBy,
+                },
+              }
+            : {}),
+      }),
+    ),
+    ...(semantics.unresolvedWindowIds
+      ? { unresolvedWindowIds: semantics.unresolvedWindowIds }
+      : {}),
+  };
+}
+
+function semanticsFor(
+  provider: ProviderQuota,
+  generatedAt: string,
+): QuotaSemantics {
+  switch (provider.provider) {
+    case "claude":
+      return claudeSemantics(provider.windows, generatedAt);
+    case "codex":
+      return codexSemantics(provider.windows, generatedAt);
+    case "grok":
+      return grokSemantics(provider.windows, generatedAt);
+    case "kimi":
+      return kimiSemantics(
+        provider.windows,
+        provider.state.untrustedWindowIds ?? [],
+        generatedAt,
+      );
+    case "zai":
+      return zaiSemantics(
+        provider.windows,
+        provider.state.untrustedWindowIds ?? [],
+        generatedAt,
+      );
+    case "agy":
+      return agySemantics(provider.windows, generatedAt);
+    case "minimax":
+      return minimaxSemantics(
+        provider.windows,
+        provider.state.untrustedWindowIds ?? [],
+        generatedAt,
+      );
+    case "mimo":
+      return unknownSemantics(
+        provider.windows,
+        "MiMo exposes local API authentication, but no first-party read-only quota endpoint is established, so model headroom remains unknown.",
+      );
+    case "deepseek":
+    case "openrouter":
+      return unknownSemantics(
+        provider.windows,
+        `${provider.label ?? provider.provider} reports a credit balance, not a usage window. model-runway exposes the raw balance but does not infer an effective remaining percentage.`,
+      );
+  }
+}
+
+function minimaxSemantics(
+  windows: QuotaWindow[],
+  untrustedWindowIds: string[],
+  generatedAt: string,
+): QuotaSemantics {
+  const modelWindows = windows.filter(
+    ({ id, kind }) => kind === "model" && id.startsWith("model:"),
+  );
+  const unresolved = windows.filter((window) => !modelWindows.includes(window));
+  const unresolvedWindowIds = [
+    ...new Set([...unresolved.map(({ id }) => id), ...untrustedWindowIds]),
+  ];
+  const models = new Map<string, QuotaWindow[]>();
+  for (const window of modelWindows) {
+    const scope = minimaxModelScope(window.id);
+    const scoped = models.get(scope) ?? [];
+    scoped.push(window);
+    models.set(scope, scoped);
+  }
+  const effectiveAvailability = [...models].map(([scope, scoped]) =>
+    unresolvedWindowIds.length > 0
+      ? unresolvedAvailability(scope, scoped, unresolvedWindowIds)
+      : availability(scope, scoped, generatedAt),
+  );
+  if (unresolvedWindowIds.length > 0) {
+    return {
+      status: "partial",
+      description:
+        "MiniMax reports quota rows for named models. Unrecognized rows are not assigned to a model, so effective model headroom remains unknown.",
+      effectiveAvailability,
+      unresolvedWindowIds,
+    };
+  }
+  return knownSemantics(
+    effectiveAvailability,
+    "MiniMax reports quota windows for named models. Each model scope is bounded only by the windows the provider reports for that model; no account-wide bound is inferred.",
+  );
+}
+
+function minimaxModelScope(id: string): string {
+  return id.replace(/:(?:5h|7d|window:[^:]+)$/, "");
+}
+
+function claudeSemantics(
+  windows: QuotaWindow[],
+  generatedAt: string,
+): QuotaSemantics {
+  const account = windows.filter(({ id }) =>
+    ["five_hour", "seven_day"].includes(id),
+  );
+  const models = windows.filter(({ kind }) => kind === "model");
+  const unresolved = windows.filter(
+    ({ id, kind }) =>
+      !["five_hour", "seven_day", "extra_usage"].includes(id) &&
+      kind !== "model",
+  );
+  if (unresolved.length > 0) {
+    return partialSemantics(
+      unresolved,
+      "Claude account windows bound every model and model windows add another bound, but unfamiliar windows prevent a definitive effective percentage.",
+    );
+  }
+
+  const effectiveAvailability: EffectiveAvailability[] = [];
+  if (account.length > 0) {
+    effectiveAvailability.push(
+      availability("all_models", account, generatedAt),
+    );
+  }
+  for (const model of models) {
+    effectiveAvailability.push(
+      availability(model.id, [...account, model], generatedAt),
+    );
+  }
+  return knownSemantics(
+    effectiveAvailability,
+    "Claude account windows bound every model. A model-specific window is an additional bound, so that model's effective remaining percentage is the minimum across the named windows.",
+  );
+}
+
+function codexSemantics(
+  windows: QuotaWindow[],
+  generatedAt: string,
+): QuotaSemantics {
+  const spendControl = windows.filter(({ id }) => id === "spend_control");
+  // Included allowance and credit-funded usage are separate vendor budgets.
+  // The cap is an account bound only for a reading with no other quota evidence;
+  // its relationship to rate-limit windows is not a simultaneous minimum.
+  const account =
+    spendControl.length === windows.length
+      ? spendControl
+      : windows.filter(isCodexAccountWindow);
+  const codeReview = windows.filter(
+    ({ id }) =>
+      id.startsWith("code_review_five_hour") ||
+      id.startsWith("code_review_weekly") ||
+      id.startsWith("code_review_window:"),
+  );
+  const modelWindows = windows.filter(({ kind }) => kind === "model");
+  const models = new Map<string, QuotaWindow[]>();
+  for (const window of modelWindows) {
+    const scope = codexModelScope(window.id);
+    const scoped = models.get(scope) ?? [];
+    scoped.push(window);
+    models.set(scope, scoped);
+  }
+  const recognized = new Set([
+    ...account,
+    ...spendControl,
+    ...codeReview,
+    ...modelWindows,
+  ]);
+  const unresolved = windows.filter((window) => !recognized.has(window));
+  if (unresolved.length > 0) {
+    return partialSemantics(
+      unresolved,
+      "Codex base account windows are applied as a bound to every model scope, including scopes that have named model windows of their own, and a named model window is an additional, separately metered budget the vendor reports alongside the base limit. A base window at zero while that model's own windows all still report allowance is published as a bound conflict rather than as the model's exhaustion. Unfamiliar windows prevent a definitive effective percentage.",
+    );
+  }
+
+  const effectiveAvailability: EffectiveAvailability[] = [];
+  if (account.length > 0) {
+    effectiveAvailability.push(
+      availability("all_models", account, generatedAt),
+    );
+  }
+  if (codeReview.length > 0) {
+    effectiveAvailability.push(
+      availability("code_review", codeReview, generatedAt),
+    );
+  }
+  for (const [scope, modelWindows] of models) {
+    effectiveAvailability.push(
+      availability(
+        scope,
+        [...account, ...modelWindows],
+        generatedAt,
+        modelWindows,
+      ),
+    );
+  }
+  return knownSemantics(
+    effectiveAvailability,
+    "Codex base account windows are applied as a bound to every model scope, including scopes that have named model windows of their own, so that model's effective remaining percentage is the minimum across the named windows. A named model window is an additional, separately metered budget the vendor reports alongside the base limit, so a base window at zero while that model's own windows all still report allowance is a contradiction between the two readings and is published as a bound conflict rather than as the model's exhaustion. Code-review windows describe a separate workload and are not included in model availability. A workspace credit cap bounds all_models only when it is the sole quota evidence. Alongside rate-limit windows it stays published separately and does not enter effective availability; no combined allowance is inferred.",
+  );
+}
+
+function grokSemantics(
+  windows: QuotaWindow[],
+  generatedAt: string,
+): QuotaSemantics {
+  const shared = windows.filter(({ id }) => id === "credits");
+  const products = windows.filter(({ id }) => id.startsWith("product:"));
+  const unresolved = windows.filter(
+    ({ id }) => id !== "credits" && !id.startsWith("product:"),
+  );
+  if (unresolved.length > 0) {
+    return partialSemantics(
+      unresolved,
+      "Grok's shared credits window bounds every product and each product window adds a product-specific bound, but unfamiliar windows prevent a definitive effective percentage.",
+    );
+  }
+
+  const effectiveAvailability: EffectiveAvailability[] = [];
+  if (shared.length > 0) {
+    effectiveAvailability.push(
+      availability("all_products", shared, generatedAt),
+    );
+  }
+  for (const product of products) {
+    effectiveAvailability.push(
+      availability(product.id, [...shared, product], generatedAt),
+    );
+  }
+  return knownSemantics(
+    effectiveAvailability,
+    "Grok's shared credits window bounds every product. A product window is an additional bound, so that product's effective remaining percentage is the minimum across the named windows.",
+  );
+}
+
+const KIMI_ACCOUNT_WINDOW_IDS = new Set(["weekly", "five_hour", "month_total"]);
+
+const KIMI_CODE_SHARE_NOTE =
+  "The monthly code window is the code-typed share of that monthly total rather than a separate allowance, so it adds no bound.";
+
+function kimiSemantics(
+  windows: QuotaWindow[],
+  untrustedWindowIds: string[],
+  generatedAt: string,
+): QuotaSemantics {
+  const bounds = windows.filter(({ id }) => KIMI_ACCOUNT_WINDOW_IDS.has(id));
+  // A window marked `shareOf` is a used-share of a parent window, not a cap
+  // of its own, so it is recognized - never unresolved - but bounds nothing.
+  const unresolved = windows.filter(
+    ({ id, shareOf }) =>
+      !KIMI_ACCOUNT_WINDOW_IDS.has(id) && shareOf === undefined,
+  );
+  const unresolvedWindowIds = [
+    ...new Set([...unresolved.map(({ id }) => id), ...untrustedWindowIds]),
+  ];
+  if (unresolvedWindowIds.length > 0) {
+    return {
+      status: "partial",
+      description: `Kimi's valid weekly, five-hour, and monthly-total account windows are known bounds, but unrecognized or unparsed limits may add bounds, so effective remaining is unknown. ${KIMI_CODE_SHARE_NOTE}`,
+      effectiveAvailability:
+        bounds.length > 0
+          ? [unresolvedAvailability("all_models", bounds, unresolvedWindowIds)]
+          : [],
+      unresolvedWindowIds,
+    };
+  }
+  return knownSemantics(
+    bounds.length > 0 ? [availability("all_models", bounds, generatedAt)] : [],
+    `Kimi's weekly, five-hour, and monthly-total account windows jointly bound every model, so effective remaining is the minimum across the named windows. ${KIMI_CODE_SHARE_NOTE}`,
+  );
+}
+
+function zaiSemantics(
+  windows: QuotaWindow[],
+  untrustedWindowIds: string[],
+  generatedAt: string,
+): QuotaSemantics {
+  const token = windows.filter(
+    ({ id }) => id === "five_hour" || id === "weekly",
+  );
+  const tool = windows.filter(({ id }) => id === "mcp_month");
+  const recognized = new Set([...token, ...tool]);
+  const unresolved = windows.filter((window) => !recognized.has(window));
+  const unresolvedWindowIds = [
+    ...new Set([...unresolved.map(({ id }) => id), ...untrustedWindowIds]),
+  ];
+  if (unresolvedWindowIds.length > 0) {
+    const effectiveAvailability: EffectiveAvailability[] = [];
+    if (token.length > 0) {
+      effectiveAvailability.push(
+        unresolvedAvailability("all_models", token, unresolvedWindowIds),
+      );
+    }
+    if (tool.length > 0) {
+      effectiveAvailability.push(
+        unresolvedAvailability("tools", tool, unresolvedWindowIds),
+      );
+    }
+    return {
+      status: "partial",
+      description:
+        "Z.AI's five-hour and weekly usage windows jointly bound model usage and the monthly tool window is a separate resource, but unfamiliar windows prevent a definitive effective percentage.",
+      effectiveAvailability,
+      unresolvedWindowIds,
+    };
+  }
+
+  const effectiveAvailability: EffectiveAvailability[] = [];
+  if (token.length > 0) {
+    effectiveAvailability.push(availability("all_models", token, generatedAt));
+  }
+  if (tool.length > 0) {
+    effectiveAvailability.push(availability("tools", tool, generatedAt));
+  }
+  return knownSemantics(
+    effectiveAvailability,
+    "Z.AI's five-hour and weekly usage windows jointly bound model usage, so effective remaining is the minimum across the named windows. The monthly tool window is an independent resource.",
+  );
+}
+
+/**
+ * Report a scope whose recognized windows are real bounds while unfamiliar
+ * windows may add further bounds, so the effective percentage stays unknown and
+ * every window that could bind the scope is named as unmeasurable.
+ *
+ * @param scope effective-availability scope name
+ * @param windows recognized windows bounding this scope only
+ * @param unresolvedWindowIds windows model-runway could not place
+ * @returns non-definitive availability entry for the scope
+ */
+function unresolvedAvailability(
+  scope: string,
+  windows: QuotaWindow[],
+  unresolvedWindowIds: string[],
+): EffectiveAvailability {
+  const boundedBy = windows.map(({ id }) => id);
+  const unmeasurableWindowIds = [...boundedBy, ...unresolvedWindowIds];
+  return {
+    scope,
+    status: "unknown",
+    boundedBy,
+    pace: summarizeEffectivePace(windows),
+    runway: {
+      status: "unknown",
+      unmeasurableWindowIds,
+    },
+    // Unrecognized limits may add bounds this scope cannot see, so the
+    // selection scalar would be computed over an incomplete bound set.
+    // Report it unmeasurable rather than optimistic.
+    selection: {
+      status: "unknown",
+      unmeasurableWindowIds,
+    },
+  };
+}
+
+/**
+ * A scope's own meter contradicting a bound it only inherits: the inherited
+ * window reports zero remaining while every window metered for this scope alone
+ * still reports allowance. Publishing the inherited zero as this scope's
+ * effective remaining would assert an exhaustion the readings dispute, so the
+ * caller reports the conflict instead of a settled number.
+ *
+ * A zero on one of the scope's *own* windows is not a conflict: that is the
+ * scope's own meter reporting exhaustion, which stands.
+ *
+ * @param windows every window bounding the scope, own and inherited
+ * @param ownWindows the subset metered for this scope alone
+ * @returns the contradiction when one exists, otherwise `undefined`
+ */
+function boundConflict(
+  windows: QuotaWindow[],
+  ownWindows: QuotaWindow[],
+): BoundConflict | undefined {
+  if (ownWindows.length === 0) return undefined;
+  const live = ownWindows.every(
+    ({ percentRemaining }) =>
+      percentRemaining !== undefined && percentRemaining > 0,
+  );
+  if (!live) return undefined;
+  const own = new Set(ownWindows);
+  const exhausted = windows.filter(
+    (window) => !own.has(window) && window.percentRemaining === 0,
+  );
+  if (exhausted.length === 0) return undefined;
+  return {
+    exhaustedWindowIds: exhausted.map(({ id }) => id),
+    liveWindowIds: ownWindows.map(({ id }) => id),
+  };
+}
+
+function availability(
+  scope: string,
+  windows: QuotaWindow[],
+  generatedAt: string,
+  /**
+   * The subset of `windows` metered for this scope alone; the rest are bounds
+   * inherited from a broader scope. Pass it only for a provider where the
+   * inherited bound's enforcement over this scope is not established, so an
+   * inherited zero that the scope's own meter contradicts is reported as a
+   * conflict instead of as exhaustion.
+   */
+  ownWindows?: QuotaWindow[],
+): EffectiveAvailability {
+  const boundedBy = windows.map(({ id }) => id);
+  const remaining = windows.map(({ percentRemaining }) => percentRemaining);
+  const pace = summarizeEffectivePace(windows);
+  const selection = summarizeEffectiveSelection(windows, generatedAt);
+  const conflict = ownWindows && boundConflict(windows, ownWindows);
+  if (conflict) {
+    // Both sides of the contradiction block the aggregate: the inherited zero
+    // is not established over this scope, and the live own windows cannot
+    // stand alone as the bound set either.
+    const unmeasurableWindowIds = [
+      ...conflict.exhaustedWindowIds,
+      ...conflict.liveWindowIds,
+    ];
+    return {
+      scope,
+      status: "unknown",
+      boundedBy,
+      boundConflict: conflict,
+      // Per-window pace is each window's own draw-down and stays true; it is
+      // the very evidence that the own meter is live.
+      pace,
+      runway: { status: "unknown", unmeasurableWindowIds },
+      selection: { status: "unknown", unmeasurableWindowIds },
+    };
+  }
+  if (
+    remaining.length === 0 ||
+    remaining.some((value) => value === undefined)
+  ) {
+    return {
+      scope,
+      status: "unknown",
+      boundedBy,
+      pace,
+      runway: computeEffectiveRunway(windows, generatedAt),
+      selection,
+    };
+  }
+  const effectivePercentRemaining = Math.min(...(remaining as number[]));
+  return {
+    scope,
+    status: "known",
+    effectivePercentRemaining,
+    boundedBy,
+    limitingWindowIds: windows
+      .filter(
+        ({ percentRemaining }) =>
+          percentRemaining === effectivePercentRemaining,
+      )
+      .map(({ id }) => id),
+    pace,
+    runway: computeEffectiveRunway(windows, generatedAt),
+    selection,
+  };
+}
+
+function isCodexAccountWindow(window: QuotaWindow): boolean {
+  return (
+    /^(?:five_hour|weekly)(?:_\d+)?$/.test(window.id) ||
+    window.id.startsWith("window:")
+  );
+}
+
+function codexModelScope(id: string): string {
+  return id.replace(/_\d+$/, "").replace(/:(?:5h|7d|window:[^:]+)$/, "");
+}
+
+function knownSemantics(
+  effectiveAvailability: EffectiveAvailability[],
+  description: string,
+): QuotaSemantics {
+  return {
+    status: effectiveAvailability.length > 0 ? "known" : "unknown",
+    description:
+      effectiveAvailability.length > 0
+        ? description
+        : "No quota windows are available, so no effective remaining percentage can be computed.",
+    effectiveAvailability,
+  };
+}
+
+function partialSemantics(
+  unresolved: QuotaWindow[],
+  description: string,
+): QuotaSemantics {
+  return {
+    status: "partial",
+    description,
+    effectiveAvailability: [],
+    unresolvedWindowIds: unresolved.map(({ id }) => id),
+  };
+}
+
+function agySemantics(
+  windows: QuotaWindow[],
+  generatedAt: string,
+): QuotaSemantics {
+  const gemini = windows.filter(
+    ({ id }) => id === "gemini_5h" || id === "gemini_weekly",
+  );
+  const claudeGpt = windows.filter(
+    ({ id }) => id === "claude_gpt_5h" || id === "claude_gpt_weekly",
+  );
+  const resolved = new Set([...gemini, ...claudeGpt]);
+  const unresolved = windows.filter((window) => !resolved.has(window));
+  const effectiveAvailability: EffectiveAvailability[] = [];
+  if (gemini.length > 0) {
+    effectiveAvailability.push(availability("gemini", gemini, generatedAt));
+  }
+  if (claudeGpt.length > 0) {
+    effectiveAvailability.push(
+      availability("claude_gpt", claudeGpt, generatedAt),
+    );
+  }
+  if (unresolved.length > 0) {
+    return {
+      status: effectiveAvailability.length > 0 ? "partial" : "unknown",
+      description:
+        "Antigravity groups Gemini windows separately from Claude/GPT windows. Within a group, the weekly and 5-hour windows jointly bound that group. Unfamiliar windows are not folded into either bound, so they stay unresolved.",
+      effectiveAvailability,
+      unresolvedWindowIds: unresolved.map(({ id }) => id),
+    };
+  }
+  return knownSemantics(
+    effectiveAvailability,
+    "Antigravity groups Gemini windows separately from Claude/GPT windows. Within a group, the weekly and 5-hour windows jointly bound that group, so that group's effective remaining percentage is the minimum across the named windows.",
+  );
+}
+
+function unknownSemantics(
+  windows: QuotaWindow[],
+  description: string,
+): QuotaSemantics {
+  return {
+    status: "unknown",
+    description:
+      windows.length > 0
+        ? description
+        : "No quota windows are available, so no effective remaining percentage can be computed.",
+    effectiveAvailability: [],
+    unresolvedWindowIds: windows.map(({ id }) => id),
+  };
+}
