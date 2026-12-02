@@ -19,10 +19,16 @@ const INTELLIGENCE_BUCKETS = new Set<IntelligenceBucket>([
   "medium",
   "low",
 ]);
-export const MODEL_CATALOG_PROVIDER_IDS: readonly ProviderId[] = [
-  ...new Set(MODEL_CATALOG.entries.map((entry) => entry.provider)),
-];
-const MODEL_KB_PROVIDERS = new Set<ProviderId>(MODEL_CATALOG_PROVIDER_IDS);
+export function modelCatalogProviderIds(): ProviderId[] {
+  return [...new Set(MODEL_CATALOG.entries.map((entry) => entry.provider))];
+}
+
+export const MODEL_CATALOG_PROVIDER_IDS: readonly ProviderId[] =
+  modelCatalogProviderIds();
+
+function isModelCatalogProvider(provider: ProviderId): boolean {
+  return modelCatalogProviderIds().includes(provider);
+}
 
 export const MODEL_SORT_KEYS = [
   "runway",
@@ -147,7 +153,7 @@ export function validateModelCatalog(catalog: ModelCatalog): void {
 
   const seen = new Set<string>();
   for (const entry of catalog.entries) {
-    if (!MODEL_KB_PROVIDERS.has(entry.provider)) {
+    if (!isModelCatalogProvider(entry.provider)) {
       throw new Error(
         `model catalog provider is unsupported: ${entry.provider}`,
       );

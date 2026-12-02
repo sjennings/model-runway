@@ -26,6 +26,7 @@ const originalClaudeProvider = PROVIDERS.claude;
 const originalCodexProvider = PROVIDERS.codex;
 const originalGrokProvider = PROVIDERS.grok;
 const originalKimiProvider = PROVIDERS.kimi;
+const originalOpenCodeGoProvider = PROVIDERS["opencode-go"];
 const originalZaiProvider = PROVIDERS.zai;
 const originalAgyProvider = PROVIDERS.agy;
 const originalMinimaxProvider = PROVIDERS.minimax;
@@ -51,6 +52,7 @@ afterEach(() => {
   PROVIDERS.codex = originalCodexProvider;
   PROVIDERS.grok = originalGrokProvider;
   PROVIDERS.kimi = originalKimiProvider;
+  PROVIDERS["opencode-go"] = originalOpenCodeGoProvider;
   PROVIDERS.zai = originalZaiProvider;
   PROVIDERS.agy = originalAgyProvider;
   PROVIDERS.minimax = originalMinimaxProvider;
@@ -85,6 +87,7 @@ describe("CLI flag parsing", () => {
       "agy",
       "zai",
       "kimi",
+      "opencode-go",
       "deepseek",
       "grok",
       "minimax",
@@ -152,6 +155,7 @@ describe("CLI flag parsing", () => {
           "agy",
           "zai",
           "kimi",
+          "opencode-go",
           "deepseek",
           "grok",
           "minimax",
@@ -1517,18 +1521,18 @@ describe("human report folding for providers that are not set up", () => {
     const output = await capture(["--tui", "--once"]);
 
     expect(output.trimEnd().split("\n").slice(-2)).toEqual([
-      "  ○ not set up  agy · zai · kimi · deepseek · grok · minimax · mimo · openrouter",
+      "  ○ not set up  agy · zai · kimi · opencode-go · deepseek · grok · minimax · mimo · openrouter",
       "                model-runway auth shows where each is read",
     ]);
     expect(output).not.toMatch(/╭─ ○ agy /);
 
     expect(output).toMatch(
-      /· 1 live · 0 stale · 1 needs attention · 8 not set up\n/,
+      /· 1 live · 0 stale · 1 needs attention · 9 not set up\n/,
     );
     expect(output).toContain("╭─ ● codex ");
     expect(output).toContain("╭─ ○ claude ");
     expect(output).toContain(
-      "  ○ not set up  agy · zai · kimi · deepseek · grok · minimax · mimo · openrouter",
+      "  ○ not set up  agy · zai · kimi · opencode-go · deepseek · grok · minimax · mimo · openrouter",
     );
     expect(output).toContain("model-runway auth shows where each is read");
     expect(output).not.toMatch(/╭─ ○ (mimo|zai|openrouter) /);
@@ -1538,7 +1542,7 @@ describe("human report folding for providers that are not set up", () => {
     stubFoldFleet();
     const output = await capture(["--tui", "--once", "--all"]);
 
-    expect(output).toContain("  ○ not set up · 8\n");
+    expect(output).toContain("  ○ not set up · 9\n");
     expect(output).toContain("╭─ ○ mimo ");
     expect(output).toContain("╭─ ○ deepseek ");
     expect(output).toContain("╭─ ○ openrouter ");
@@ -1669,7 +1673,7 @@ describe("human report folding for providers that are not set up", () => {
 
       process.stdin.emit("data", Buffer.from("a"));
       await settle("a hide not set up");
-      expect(lastFrame()).toContain("  ○ not set up · 8");
+      expect(lastFrame()).toContain("  ○ not set up · 9");
       expect(lastFrame()).toContain("╭─ ○ zai ");
 
       process.stdin.emit("data", Buffer.from("q"));
@@ -2231,6 +2235,9 @@ describe("default compact decision blocks", () => {
     });
     PROVIDERS.grok = providerWithQuota(grokModelAuthOnlyQuota());
     PROVIDERS.kimi = providerWithQuota(rateLimitedKimiQuota());
+    PROVIDERS["opencode-go"] = providerWithQuota(
+      emptyFreshQuota("opencode-go", "OpenCode Go"),
+    );
     PROVIDERS.zai = providerWithQuota(zaiWithUnfamiliarWindow());
     PROVIDERS.agy = providerWithQuota(unavailableAgyQuota());
     PROVIDERS.minimax = providerWithQuota(
@@ -2259,6 +2266,7 @@ describe("default compact decision blocks", () => {
       "kimi",
       "mimo",
       "minimax",
+      "opencode-go",
       "openrouter",
       "zai",
     ]);
@@ -3058,6 +3066,7 @@ describe("CLI plumbing", () => {
     PROVIDERS.codex = providerWithAuth("codex", "Codex");
     PROVIDERS.grok = providerWithAuth("grok", "Grok");
     PROVIDERS.kimi = providerWithAuth("kimi", "Kimi");
+    PROVIDERS["opencode-go"] = providerWithAuth("opencode-go", "OpenCode Go");
     PROVIDERS.zai = providerWithAuth("zai", "Z.AI");
     PROVIDERS.agy = providerWithAuth("agy", "Antigravity");
     PROVIDERS.minimax = providerWithAuth("minimax", "MiniMax");

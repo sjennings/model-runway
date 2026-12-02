@@ -3,6 +3,7 @@ import {
   type ProviderPresence,
 } from "./lib/source-attempts.js";
 import { collapseHome } from "./lib/fs.js";
+import { getActiveProviderManifest as getProviderManifest } from "./providers/manifest.js";
 import { isUsageFetchFailure } from "./providers/usage-fetch-failure.js";
 import type {
   EffectiveAvailability,
@@ -125,6 +126,7 @@ const MOCHA: Palette = {
     agy: { rgb: [232, 184, 109], ansi16: "93", bold: true },
     zai: { rgb: [129, 216, 209], ansi16: "96", bold: true },
     kimi: { rgb: [245, 194, 231], ansi16: "95", bold: true },
+    "opencode-go": { rgb: [160, 210, 255], ansi16: "96", bold: true },
     deepseek: { rgb: [88, 160, 242], ansi16: "94", bold: true },
     grok: { rgb: [180, 190, 254], ansi16: "95", bold: true },
     minimax: { rgb: [255, 196, 112], ansi16: "93", bold: true },
@@ -165,6 +167,7 @@ const LATTE: Palette = {
     agy: { rgb: [190, 120, 10], ansi16: "93", bold: true },
     zai: { rgb: [0, 130, 110], ansi16: "96", bold: true },
     kimi: { rgb: [206, 60, 170], ansi16: "95", bold: true },
+    "opencode-go": { rgb: [40, 120, 220], ansi16: "96", bold: true },
     deepseek: { rgb: [40, 110, 220], ansi16: "94", bold: true },
     grok: { rgb: [92, 106, 240], ansi16: "95", bold: true },
     minimax: { rgb: [215, 70, 0], ansi16: "93", bold: true },
@@ -1478,15 +1481,27 @@ function renderLine(line: Line, { depth, theme }: RenderStyle): string {
     .join("");
 }
 
+const DEFAULT_CUSTOM_ACCENT: Record<TuiTheme, StyleSpec> = {
+  dark: { rgb: [180, 190, 254], ansi16: "96", bold: true },
+  light: { rgb: [64, 120, 200], ansi16: "96", bold: true },
+};
+
 function styleSgr(
   style: StyleName,
   depth: TuiColorDepth,
   theme: TuiTheme,
 ): string {
   const palette = PALETTES[theme];
-  const spec = style.startsWith("accent:")
-    ? palette.accents[style.slice("accent:".length) as ProviderId]
-    : palette.styles[style as Exclude<StyleName, `accent:${ProviderId}`>];
+  let spec: StyleSpec;
+  if (style.startsWith("accent:")) {
+    const providerId = style.slice("accent:".length) as ProviderId;
+    spec =
+      getProviderManifest(providerId)?.tui?.[theme] ??
+      palette.accents[providerId] ??
+      DEFAULT_CUSTOM_ACCENT[theme];
+  } else {
+    spec = palette.styles[style as Exclude<StyleName, `accent:${ProviderId}`>];
+  }
   const codes: string[] = [];
   if (spec.bold) codes.push("1");
   if (depth === "truecolor") {

@@ -1,9 +1,8 @@
 import { CliError } from "./errors.js";
-import { MODEL_CATALOG_PROVIDER_IDS } from "./models.js";
-import { parseProviders } from "./providers/index.js";
+import { modelCatalogProviderIds } from "./models.js";
+import { parseProviders, registeredProviderIds } from "./providers/index.js";
 import { TUI_THEME_SETTINGS, type TuiThemeSetting } from "./tui.js";
 import {
-  PROVIDER_IDS,
   type CapabilitySortKey,
   type DifficultyTier,
   type IntelligenceBucket,
@@ -151,7 +150,8 @@ function rejectQuotaOnlyFlags(flags: QuotaFlags): void {
 
 /** Parse flags accepted by the `models` evidence-join command. */
 export function parseModelsFlags(args: string[]): ModelsFlags {
-  const parsed = parseCommonFlags(args, MODEL_CATALOG_PROVIDER_IDS);
+  const catalogProviders = modelCatalogProviderIds();
+  const parsed = parseCommonFlags(args, catalogProviders);
   rejectQuotaOnlyFlags(parsed);
   rejectSelectOnlyFlags(parsed);
   const flags = stripSelectFlags(parsed);
@@ -166,7 +166,7 @@ export function parseModelsFlags(args: string[]): ModelsFlags {
       );
     }
     if (!flags.namedProviders) {
-      return { ...flags, providers: [...PROVIDER_IDS] };
+      return { ...flags, providers: registeredProviderIds() };
     }
     return flags;
   }
@@ -201,13 +201,13 @@ export function parseModelsFlags(args: string[]): ModelsFlags {
     );
   }
   const unsupported = flags.providers.find(
-    (provider) => !MODEL_CATALOG_PROVIDER_IDS.includes(provider),
+    (provider) => !catalogProviders.includes(provider),
   );
   if (unsupported) {
     throw new CliError(
       `models does not support provider: ${unsupported}`,
       "VALIDATION_ERROR",
-      [`Supported model providers: ${MODEL_CATALOG_PROVIDER_IDS.join(", ")}`],
+      [`Supported model providers: ${catalogProviders.join(", ")}`],
     );
   }
   return flags;
@@ -215,7 +215,7 @@ export function parseModelsFlags(args: string[]): ModelsFlags {
 
 /** Parse flags accepted by the `select` model-selection command. */
 export function parseSelectFlags(args: string[]): SelectFlags {
-  const flags = parseCommonFlags(args, PROVIDER_IDS);
+  const flags = parseCommonFlags(args, registeredProviderIds());
   rejectQuotaOnlyFlags(flags);
   if (
     flags.intelligence !== undefined ||
@@ -786,7 +786,7 @@ function parseProviderScope(
     throw new CliError(
       error instanceof Error ? error.message : "unsupported provider",
       "VALIDATION_ERROR",
-      [`Supported providers: ${PROVIDER_IDS.join(", ")}`],
+      [`Supported providers: ${registeredProviderIds().join(", ")}`],
     );
   }
 }

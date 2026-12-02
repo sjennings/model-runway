@@ -1,4 +1,5 @@
 import { degradedSources } from "./lib/source-attempts.js";
+import { getActiveProviderManifest as getProviderManifest } from "./providers/manifest.js";
 import {
   computeEffectiveRunway,
   computeWindowPace,
@@ -146,6 +147,8 @@ function semanticsFor(
       );
     case "agy":
       return agySemantics(provider.windows, generatedAt);
+    case "opencode-go":
+      return opencodeGoSemantics(provider.windows, generatedAt);
     case "minimax":
       return minimaxSemantics(
         provider.windows,
@@ -163,7 +166,103 @@ function semanticsFor(
         provider.windows,
         `${provider.label ?? provider.provider} reports a credit balance, not a usage window. model-runway exposes the raw balance but does not infer an effective remaining percentage.`,
       );
+    default:
+      return declarativeSemantics(provider, generatedAt);
   }
+}
+
+function opencodeGoSemantics(
+  windows: QuotaWindow[],
+  generatedAt: string,
+): QuotaSemantics {
+  if (windows.length === 0) {
+    return unknownSemantics(windows, "OpenCode Go reported no quota windows.");
+  }
+  const plan = windows.filter(({ id }) =>
+    ["rolling", "five_hour", "weekly", "monthly"].includes(id),
+  );
+  const recognized = new Set(plan);
+  const present = new Set(
+    plan.map(({ id }) => (id === "five_hour" ? "rolling" : id)),
+  );
+  const missing = (["rolling", "weekly", "monthly"] as const).filter(
+    (id) => !present.has(id),
+  );
+  const unresolved = windows.filter((window) => !recognized.has(window));
+  const unresolvedWindowIds = [
+    ...new Set([...unresolved.map(({ id }) => id), ...missing]),
+  ];
+  if (unresolvedWindowIds.length > 0) {
+    return {
+      status: "partial",
+      description:
+        "OpenCode Go's rolling, weekly, and monthly windows are stacked plan caps that jointly bound Go-plan usage, but unfamiliar or missing windows prevent a definitive effective percentage.",
+      effectiveAvailability:
+        plan.length > 0
+          ? [unresolvedAvailability("all_models", plan, unresolvedWindowIds)]
+          : [],
+      unresolvedWindowIds,
+    };
+  }
+  return knownSemantics(
+    plan.length > 0 ? [availability("all_models", plan, generatedAt)] : [],
+    "OpenCode Go's rolling, weekly, and monthly windows are stacked plan caps ($12 per rolling 5 hours, $30 per week, $60 per month) that jointly bound Go-plan usage, so effective remaining is the minimum across the named windows. A zeroed plan window blocks Go-plan requests; the vendor's free-model fallback or an opted-in Zen balance may still serve past it, which this endpoint does not report.",
+  );
+}
+
+function declarativeSemantics(
+  provider: ProviderQuota,
+  generatedAt: string,
+): QuotaSemantics {
+  const config = getProviderManifest(provider.provider)?.semantics;
+  const label = provider.label ?? provider.provider;
+  const windows = provider.windows;
+  const mode = config?.mode ?? (windows.length > 0 ? "all_models" : "unknown");
+
+  if (mode === "credits_only" || mode === "unknown") {
+    return unknownSemantics(
+      windows,
+      config?.description ??
+        `${label} does not declare combinable quota windows, so effective remaining percentage remains unknown.`,
+    );
+  }
+
+  if (windows.length === 0) {
+    return unknownSemantics(
+      windows,
+      config?.description ?? `${label} reported no quota windows.`,
+    );
+  }
+
+  if (mode === "per_window") {
+    return knownSemantics(
+      windows.map((window) => availability(window.id, [window], generatedAt)),
+      config?.description ??
+        `Each ${label} quota window bounds its own scope independently.`,
+    );
+  }
+
+  const required = config?.requiredWindowIds ?? [];
+  const presentIds = new Set(windows.map((window) => window.id));
+  const missing = required.filter((id) => !presentIds.has(id));
+  if (missing.length > 0) {
+    return {
+      status: "partial",
+      description:
+        config?.description ??
+        `${label}'s windows jointly bound every model, but missing required windows leave effective remaining unknown.`,
+      effectiveAvailability: [
+        unresolvedAvailability("all_models", windows, missing),
+      ],
+      unresolvedWindowIds: missing,
+    };
+  }
+
+  return knownSemantics(
+    [availability("all_models", windows, generatedAt)],
+    config?.description ??
+      `${label}'s quota windows jointly bound every model, so effective remaining is the minimum across them.`,
+  );
 }
 
 function minimaxSemantics(

@@ -2,8 +2,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CliError } from "./errors.js";
 import { configDir, expandHome } from "./lib/user-config.js";
+import { isProviderId, registeredProviderIds } from "./providers/index.js";
 import {
-  PROVIDER_IDS,
   type BenchmarkModelEntry,
   type BenchmarkSelectionConfig,
   type BenchmarkThresholds,
@@ -16,7 +16,6 @@ import {
 /** Environment variable overriding the default `benchmarks.json` location. */
 export const BENCHMARKS_ENV = "MODEL_RUNWAY_BENCHMARKS";
 
-const PROVIDER_ID_SET = new Set<string>(PROVIDER_IDS);
 const DIFFICULTY_TIERS = ["low", "medium", "high"] as const;
 const TIER_KEY_SET = new Set<string>(DIFFICULTY_TIERS);
 const SELECTION_KEY_SET = new Set<string>([
@@ -365,14 +364,11 @@ function validateModels(
       throw validationError(sourcePath, `\`${prefix}\` must be an object`);
     }
 
-    if (
-      typeof item.provider !== "string" ||
-      !PROVIDER_ID_SET.has(item.provider)
-    ) {
+    if (typeof item.provider !== "string" || !isProviderId(item.provider)) {
       throw validationError(
         sourcePath,
         `\`${prefix}.provider\` is unsupported: ${JSON.stringify(item.provider)}`,
-        [`Supported providers: ${PROVIDER_IDS.join(", ")}`],
+        [`Supported providers: ${registeredProviderIds().join(", ")}`],
       );
     }
     const provider = item.provider as ProviderId;

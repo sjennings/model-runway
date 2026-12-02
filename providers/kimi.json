@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "kimi",
+  "label": "Kimi",
+  "order": 50,
+  "adapter": "builtin",
+  "tui": {
+    "dark": {
+      "rgb": [245, 194, 231],
+      "ansi16": "95",
+      "bold": true
+    },
+    "light": {
+      "rgb": [206, 60, 170],
+      "ansi16": "95",
+      "bold": true
+    }
+  },
+  "models": [
+    {
+      "id": "kimi-k2.5",
+      "label": "Kimi K2.5",
+      "intelligence": "high",
+      "aliases": ["kimi-k2-5"]
+    },
+    {
+      "id": "kimi-k2",
+      "label": "Kimi K2",
+      "intelligence": "medium"
+    },
+    {
+      "id": "kimi-k1.5",
+      "label": "Kimi K1.5",
+      "intelligence": "low"
+    }
+  ]
+}

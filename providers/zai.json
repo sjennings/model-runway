@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "zai",
+  "label": "Z.AI",
+  "order": 40,
+  "adapter": "builtin",
+  "tui": {
+    "dark": {
+      "rgb": [129, 216, 209],
+      "ansi16": "96",
+      "bold": true
+    },
+    "light": {
+      "rgb": [0, 130, 110],
+      "ansi16": "96",
+      "bold": true
+    }
+  }
+}

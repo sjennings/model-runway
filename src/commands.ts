@@ -30,7 +30,7 @@ import {
 import { takeFetchTurn } from "./lib/fetch-lock.js";
 import { withInputTrace } from "./lib/input-trace.js";
 import { withQuotaSemantics } from "./interpretation.js";
-import { createModelsResponse, MODEL_CATALOG_PROVIDER_IDS } from "./models.js";
+import { createModelsResponse, modelCatalogProviderIds } from "./models.js";
 import { providerPresence } from "./lib/source-attempts.js";
 import {
   readTuiAccountLabels,
@@ -344,8 +344,9 @@ export async function modelsCommand(
     ...(flags.sort === "runway" ? { sort: flags.sort } : {}),
   });
 
+  const catalogProviders = modelCatalogProviderIds();
   const modelProviders = quota.providers.filter((provider) =>
-    MODEL_CATALOG_PROVIDER_IDS.includes(provider.provider),
+    catalogProviders.includes(provider.provider),
   );
   if (modelProviders.every(isFailed)) process.exitCode = 1;
   return flags.json

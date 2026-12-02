@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "agy",
+  "label": "Antigravity",
+  "order": 30,
+  "adapter": "builtin",
+  "tui": {
+    "dark": {
+      "rgb": [232, 184, 109],
+      "ansi16": "93",
+      "bold": true
+    },
+    "light": {
+      "rgb": [190, 120, 10],
+      "ansi16": "93",
+      "bold": true
+    }
+  }
+}

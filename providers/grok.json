@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "grok",
+  "label": "Grok",
+  "order": 80,
+  "adapter": "builtin",
+  "tui": {
+    "dark": {
+      "rgb": [180, 190, 254],
+      "ansi16": "95",
+      "bold": true
+    },
+    "light": {
+      "rgb": [92, 106, 240],
+      "ansi16": "95",
+      "bold": true
+    }
+  },
+  "models": [
+    {
+      "id": "grok-4",
+      "label": "Grok 4",
+      "intelligence": "high",
+      "aliases": ["grok-4-latest"]
+    },
+    {
+      "id": "grok-4-fast",
+      "label": "Grok 4 Fast",
+      "intelligence": "medium",
+      "aliases": ["grok-4-fast-reasoning"]
+    },
+    {
+      "id": "grok-3-mini",
+      "label": "Grok 3 Mini",
+      "intelligence": "low"
+    }
+  ]
+}

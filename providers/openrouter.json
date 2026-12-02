@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "openrouter",
+  "label": "OpenRouter",
+  "order": 110,
+  "adapter": "builtin",
+  "tui": {
+    "dark": {
+      "rgb": [183, 148, 232],
+      "ansi16": "95",
+      "bold": true
+    },
+    "light": {
+      "rgb": [136, 57, 239],
+      "ansi16": "95",
+      "bold": true
+    }
+  }
+}

@@ -23,6 +23,7 @@ import type {
   ProviderStatus,
   QuotaWindow,
 } from "./types.js";
+import { getActiveProviderManifests } from "./providers/manifest.js";
 import { PROVIDER_IDS } from "./types.js";
 
 const PROVIDER_SOURCES = [
@@ -609,10 +610,11 @@ export function writeCachedProviders(
     if (cacheable.length === 0 && !clearedExisting) return;
     for (const provider of cacheable)
       byProvider.set(cacheIdentity(provider.snapshot), provider);
+    const activeIds = activeProviderIds();
     const merged = [...byProvider.values()].sort(
       (a, b) =>
-        PROVIDER_IDS.indexOf(a.snapshot.provider) -
-          PROVIDER_IDS.indexOf(b.snapshot.provider) ||
+        activeIds.indexOf(a.snapshot.provider) -
+          activeIds.indexOf(b.snapshot.provider) ||
         (a.snapshot.accountKey ?? DEFAULT_ACCOUNT_KEY).localeCompare(
           b.snapshot.accountKey ?? DEFAULT_ACCOUNT_KEY,
         ),
@@ -955,13 +957,18 @@ function normalizeDegradedSource(raw: unknown): DegradedSource | undefined {
   return error ? { source, error } : { source };
 }
 
+function activeProviderIds(): readonly ProviderId[] {
+  const fromManifests = getActiveProviderManifests().map((m) => m.id);
+  return fromManifests.length > 0 ? fromManifests : PROVIDER_IDS;
+}
+
 function normalizeCachedProvider(
   raw: unknown,
   schemaVersion: number,
 ): CachedProvider | undefined {
   const data = objectValue(raw);
   if (!data) return undefined;
-  const provider = literalValue(data.provider, PROVIDER_IDS);
+  const provider = literalValue(data.provider, activeProviderIds());
   const label = stringValue(data.label);
   const source = cachedSource(data.source);
   const state = objectValue(data.state);

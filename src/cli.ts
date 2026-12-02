@@ -6,13 +6,14 @@ import {
   type QuotaContext,
 } from "./commands.js";
 import { CliError, formatCliError } from "./errors.js";
-import { PROVIDER_IDS } from "./types.js";
+import { registeredProviderIds } from "./providers/index.js";
 import { VERSION } from "./version.js";
 
 export const DESCRIPTION =
   "Report local agent-provider quota windows and select models by capability and headroom.";
 
-export const TOP_HELP = `usage: model-runway [quota|auth|models|select] [flags]
+export function renderTopHelp(): string {
+  return `usage: model-runway [quota|auth|models|select] [flags]
 
 commands:
   quota (default)   Report local quota windows, pace, and runway
@@ -21,7 +22,7 @@ commands:
   select            Pick a ready model by capability, difficulty, runway, and cost
 
 flags:
-  --provider <${PROVIDER_IDS.join(",")}>
+  --provider <${registeredProviderIds().join(",")}>
   --json            Emit normalized JSON output
   --full            Include full audit windows, pace inputs, and attempts
   --tui             Render live interactive terminal dashboard (r refresh, q quit)
@@ -47,6 +48,10 @@ flags:
   -h, --help
   -v, --version
 
+custom providers:
+  Drop JSON manifests into ~/.config/model-runway/providers/ (or $MODEL_RUNWAY_PROVIDERS_DIR).
+  See docs/PROVIDERS.md for the schema and examples.
+
 examples:
   model-runway
   model-runway --tui
@@ -56,6 +61,7 @@ examples:
   model-runway models --capability coding --difficulty medium --sort score
   model-runway select --capability coding --difficulty medium --json
 `;
+}
 
 type WritableStreamLike = { write: (chunk: string) => unknown };
 
@@ -82,7 +88,7 @@ export async function main(options: MainOptions = {}): Promise<void> {
 
   const first = argv[0];
   if (first === "--help" || first === "-h") {
-    writeLine(stdout, TOP_HELP);
+    writeLine(stdout, renderTopHelp());
     return;
   }
   if (first === "-v" || first === "-V" || first === "--version") {

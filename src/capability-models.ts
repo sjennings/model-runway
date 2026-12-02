@@ -11,8 +11,8 @@ import {
   stateSummary,
   tieGroups,
 } from "./models.js";
+import { getActiveProviderManifests } from "./providers/manifest.js";
 import {
-  PROVIDER_IDS,
   SELECTION_SCALAR_KEY,
   type BenchmarkModelEntry,
   type BenchmarkSelectionConfig,
@@ -191,7 +191,13 @@ export function benchmarkedProvidersFor(
     if (minScore !== undefined && score < minScore) continue;
     present.add(entry.provider);
   }
-  return PROVIDER_IDS.filter((provider) => present.has(provider));
+  const ordered = getActiveProviderManifests()
+    .map((manifest) => manifest.id)
+    .filter((provider) => present.has(provider));
+  for (const provider of present) {
+    if (!ordered.includes(provider)) ordered.push(provider);
+  }
+  return ordered;
 }
 
 /** Sorted list of all distinct capability names present in `benchmarks.models`. */

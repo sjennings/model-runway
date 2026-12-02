@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "codex",
+  "label": "Codex",
+  "order": 20,
+  "adapter": "builtin",
+  "tui": {
+    "dark": {
+      "rgb": [148, 226, 213],
+      "ansi16": "96",
+      "bold": true
+    },
+    "light": {
+      "rgb": [23, 146, 153],
+      "ansi16": "96",
+      "bold": true
+    }
+  },
+  "models": [
+    {
+      "id": "gpt-5.3-codex",
+      "label": "GPT-5.3-Codex",
+      "intelligence": "high",
+      "windowIds": ["model:codex_bengalfox"],
+      "aliases": ["codex_bengalfox", "GPT-5.3-Codex-Spark"]
+    },
+    {
+      "id": "gpt-5.1-codex",
+      "label": "GPT-5.1-Codex",
+      "intelligence": "high",
+      "windowIds": ["model:gpt-5.1-codex"]
+    },
+    {
+      "id": "gpt-5-codex-mini",
+      "label": "GPT-5-Codex Mini",
+      "intelligence": "medium",
+      "windowIds": ["model:gpt-5-codex-mini"]
+    }
+  ]
+}

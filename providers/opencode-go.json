@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "opencode-go",
+  "label": "OpenCode Go",
+  "order": 60,
+  "adapter": "builtin",
+  "tui": {
+    "dark": {
+      "rgb": [160, 210, 255],
+      "ansi16": "96",
+      "bold": true
+    },
+    "light": {
+      "rgb": [40, 120, 220],
+      "ansi16": "96",
+      "bold": true
+    }
+  }
+}

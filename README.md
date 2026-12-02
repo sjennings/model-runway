@@ -12,18 +12,19 @@ Local multi-provider AI quota tracker and headroom-based model selector for codi
 
 Focused on coding-CLI and `pi`-integrated providers:
 
-| Provider     | Auth / CLI Integration                                                 |
-| ------------ | ---------------------------------------------------------------------- |
-| `claude`     | Claude Code (`~/.claude` / macOS Keychain / `CLAUDE_CODE_OAUTH_TOKEN`) |
-| `codex`      | Codex CLI (`~/.codex`) and `pi` (`openai-codex`)                       |
-| `agy`        | Antigravity CLI                                                        |
-| `zai`        | Z.AI / `pi` auth store                                                 |
-| `kimi`       | Kimi Code CLI and `pi` auth store                                      |
-| `deepseek`   | `DEEPSEEK_API_KEY` and `pi` auth store                                 |
-| `grok`       | Grok CLI and `pi` (`xai`) auth store                                   |
-| `minimax`    | MiniMax CLI / `MINIMAX_API_KEY` and `pi` auth store                    |
-| `mimo`       | `MIMO_API_KEY` and `pi` auth store                                     |
-| `openrouter` | `OPENROUTER_API_KEY` and `pi` auth store                               |
+| Provider      | Auth / CLI Integration                                                 |
+| ------------- | ---------------------------------------------------------------------- |
+| `claude`      | Claude Code (`~/.claude` / macOS Keychain / `CLAUDE_CODE_OAUTH_TOKEN`) |
+| `codex`       | Codex CLI (`~/.codex`) and `pi` (`openai-codex`)                       |
+| `agy`         | Antigravity CLI                                                        |
+| `zai`         | Z.AI / `pi` auth store                                                 |
+| `kimi`        | Kimi Code CLI and `pi` auth store                                      |
+| `opencode-go` | OpenCode 2.x SQLite DB / `auth.json` and opt-in `pi` (`opencode-go`)   |
+| `deepseek`    | `DEEPSEEK_API_KEY` and `pi` auth store                                 |
+| `grok`        | Grok CLI and `pi` (`xai`) auth store                                   |
+| `minimax`     | MiniMax CLI / `MINIMAX_API_KEY` and `pi` auth store                    |
+| `mimo`        | `MIMO_API_KEY` and `pi` auth store                                     |
+| `openrouter`  | `OPENROUTER_API_KEY` and `pi` auth store                               |
 
 ## Installation
 
@@ -115,11 +116,22 @@ Optional human-only display preferences live at `~/.config/model-runway/config.j
 
 Set `"show": "used"` to draw percent used instead of percent remaining. Palette precedence is `--theme <light|dark|system>` > `MODEL_RUNWAY_THEME` > `dark`.
 
+### Adding Custom Providers (No Recompile)
+
+All providers are declared as data-driven JSON manifests in [`providers/`](providers/). End users can add new providers — or override/disable bundled ones — by dropping JSON files into `~/.config/model-runway/providers/` (or `$MODEL_RUNWAY_PROVIDERS_DIR`):
+
+- `"adapter": "http-json"` — full declarative HTTP JSON quota/credit fetcher with env/`pi`/JSON-file auth, JSON Pointer extraction, pace/runway semantics, TUI colors, and catalog models.
+- `"adapter": "auth-only"` — local credential presence check with zero network calls.
+
+See [docs/PROVIDERS.md](docs/PROVIDERS.md) for copy-paste examples and the full manifest schema.
+
 ### Environment Variables
 
+- `MODEL_RUNWAY_PROVIDERS_DIR` — directory of custom/override provider JSON manifests (default `~/.config/model-runway/providers/`)
 - `MODEL_RUNWAY_BENCHMARKS` — path to `benchmarks.json`
 - `MODEL_RUNWAY_MAX_AGE` — default cache reuse duration (e.g. `90s`, `5m`, max `1h`)
 - `MODEL_RUNWAY_THEME` — TUI palette (`light`, `dark`, `system`)
+- `MODEL_RUNWAY_OPENCODE_GO_PI_AUTH` — set `1` to read Pi's `opencode-go` entry ahead of OpenCode's local store
 - `MODEL_RUNWAY_SNAPSHOT` — cache-format JSON snapshot file for offline testing
 - `MODEL_RUNWAY_CODEX_BINARY` — override path to the `codex` binary
 

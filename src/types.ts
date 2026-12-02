@@ -1,27 +1,37 @@
-export type ProviderId =
+export type BuiltinProviderId =
   | "claude"
   | "codex"
   | "agy"
   | "zai"
   | "kimi"
+  | "opencode-go"
   | "deepseek"
   | "grok"
   | "minimax"
   | "mimo"
   | "openrouter";
 
-export const PROVIDER_IDS = [
+/**
+ * Built-in provider IDs plus any user-defined provider ID loaded from a JSON
+ * manifest in `providers/` or `~/.config/model-runway/providers/`.
+ */
+export type ProviderId = BuiltinProviderId | (string & {});
+
+export const BUILTIN_PROVIDER_IDS = [
   "claude",
   "codex",
   "agy",
   "zai",
   "kimi",
+  "opencode-go",
   "deepseek",
   "grok",
   "minimax",
   "mimo",
   "openrouter",
-] as const satisfies readonly ProviderId[];
+] as const satisfies readonly BuiltinProviderId[];
+
+export const PROVIDER_IDS: readonly ProviderId[] = BUILTIN_PROVIDER_IDS;
 
 export type ProviderSource =
   | "oauth"

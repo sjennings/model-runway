@@ -63,6 +63,10 @@ delete process.env.MODEL_RUNWAY_MAX_AGE;
 delete process.env.MODEL_RUNWAY_SNAPSHOT;
 // Benchmark discovery tests supply their own config path or env var.
 delete process.env.MODEL_RUNWAY_BENCHMARKS;
+// Provider manifest tests supply their own custom directory.
+delete process.env.MODEL_RUNWAY_PROVIDERS_DIR;
+delete process.env.MODEL_RUNWAY_OPENCODE_GO_PI_AUTH;
+delete process.env.OPENCODE_DB;
 // Theme tests inject the OS probe and opt in themselves; never inherit a
 // system-theme request that would read the developer's appearance settings.
 delete process.env.MODEL_RUNWAY_THEME;
