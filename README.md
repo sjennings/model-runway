@@ -1,16 +1,12 @@
 # model-runway
 
-Local multi-provider AI quota tracker and headroom-based model selector for coding agents (including [BMad](https://github.com/bmad-code-org/BMAD-METHOD) + `herdr-core` multi-CLI workflows).
+Local quota tracking and headroom-based model selection for coding agents, including [BMad](https://github.com/bmad-code-org/BMAD-METHOD) and `herdr-core` workflows.
 
-`model-runway` inspects local provider auth stores, reads first-party usage/quota endpoints directly from your machine, computes effective headroom, burn pace, and runway across windows, and optionally picks the best ready model for a given capability and difficulty from your own `benchmarks.json`.
+`model-runway` reads your existing local CLI credentials (`claude`, `codex`, `agy`, `pi`, and API-key env vars) and queries first-party usage endpoints directly from your machine. It never proxies requests, relays tokens, or mints credentials. From the raw usage windows, it computes effective remaining headroom, burn pace, and projected runway, and can pick a ready model from your own `benchmarks.json` with ordered fallbacks.
 
-- **Local first:** Reads your existing local CLI credentials (`claude`, `codex`, `agy`, `pi`, etc.) and calls first-party provider endpoints directly — never proxies, relays, or mints credentials.
-- **Headroom-aware selection:** `model-runway select` runs a 5-stage pipeline (health gate, shared-scope cost dedupe, runway/spend-priority banding, and relative-cost selection with ordered fallbacks) designed for multi-model coding and code-review dispatchers.
-- **Human & machine friendly:** Compact aligned tables by default, normalized `--json` for scripts/agents, and `--tui` for a live local terminal dashboard.
+Output formats: aligned tables by default, `--json` for scripts and dispatchers, and `--tui` for a live terminal dashboard.
 
 ## Supported Providers
-
-Focused on coding-CLI and `pi`-integrated providers:
 
 | Provider      | Auth / CLI Integration                                                 |
 | ------------- | ---------------------------------------------------------------------- |
@@ -33,8 +29,10 @@ Requires Node.js >= 22.19 and `pnpm`:
 ```sh
 pnpm install
 pnpm run build
-pnpm link --global
+npm link
 ```
+
+If pnpm's global bin directory is on your `PATH`, `pnpm link --global` works as well.
 
 ## Usage
 
@@ -45,7 +43,7 @@ model-runway
 # Live terminal dashboard (r to refresh, a to toggle absent providers, q to quit)
 model-runway --tui
 
-# Machine-readable JSON with 5-minute burst cache reuse
+# Machine-readable JSON with 5-minute cache reuse
 model-runway --json --max-age 5m
 
 # Inspect local auth sources without printing secrets
@@ -54,25 +52,25 @@ model-runway auth
 # Join personal capability benchmarks with live quota
 model-runway models --capability coding --difficulty medium --sort score
 
-# Select a ready model + ordered fallbacks for an agent dispatcher
+# Select a ready model and ordered fallbacks for an agent dispatcher
 model-runway select --capability coding --difficulty medium --max-age 5m --json
 ```
 
+`model-runway select` filters out unhealthy or stale lanes, deduplicates models sharing a quota scope by cost, bands candidates by runway and spend priority, and returns the winning model plus ordered fallbacks.
+
 ### Keychain Access (macOS)
 
-`model-runway` never prompts for macOS Keychain access unless you explicitly opt in once:
+`model-runway` skips macOS Keychain prompts by default. To grant access once:
 
 ```sh
 model-runway --allow-keychain-prompt
 ```
 
-Choose **Always Allow** on the prompt; future non-interactive reads reuse the account-scoped grant.
+Choose **Always Allow** on the macOS prompt so later non-interactive reads reuse the account-scoped grant.
 
 ### Benchmarks Configuration (`benchmarks.json`)
 
-`models --capability` and `select` read benchmarks from `--benchmarks <file>`, else `MODEL_RUNWAY_BENCHMARKS`, else `$XDG_CONFIG_HOME/model-runway/benchmarks.json` (default `~/.config/model-runway/benchmarks.json`).
-
-Example:
+`models --capability` and `select` read benchmarks from `--benchmarks <file>`, then `MODEL_RUNWAY_BENCHMARKS`, then `$XDG_CONFIG_HOME/model-runway/benchmarks.json` (default `~/.config/model-runway/benchmarks.json`).
 
 ```json
 {
@@ -104,7 +102,7 @@ Example:
 
 ### TUI Preferences (`config.json`)
 
-Optional human-only display preferences live at `~/.config/model-runway/config.json`:
+Optional display settings live at `~/.config/model-runway/config.json`:
 
 ```json
 {
@@ -118,22 +116,24 @@ Set `"show": "used"` to draw percent used instead of percent remaining. Palette 
 
 ### Adding Custom Providers (No Recompile)
 
-All providers are declared as data-driven JSON manifests in [`providers/`](providers/). End users can add new providers — or override/disable bundled ones — by dropping JSON files into `~/.config/model-runway/providers/` (or `$MODEL_RUNWAY_PROVIDERS_DIR`):
+Bundled providers are declared as JSON manifests in [`providers/`](providers/). You can add providers, override bundled ones, or disable a bundled provider (`"enabled": false`) by placing JSON files in `~/.config/model-runway/providers/` (or `$MODEL_RUNWAY_PROVIDERS_DIR`):
 
-- `"adapter": "http-json"` — full declarative HTTP JSON quota/credit fetcher with env/`pi`/JSON-file auth, JSON Pointer extraction, pace/runway semantics, TUI colors, and catalog models.
-- `"adapter": "auth-only"` — local credential presence check with zero network calls.
+- `"adapter": "http-json"`: declarative HTTP JSON fetcher with `env`, `pi`, or JSON-file auth, JSON Pointer extraction, pace and runway semantics, TUI colors, and catalog models.
+- `"adapter": "auth-only"`: local credential check with no network calls.
 
-See [docs/PROVIDERS.md](docs/PROVIDERS.md) for copy-paste examples and the full manifest schema.
+See [docs/PROVIDERS.md](docs/PROVIDERS.md) for examples and the full manifest schema.
 
 ### Environment Variables
 
-- `MODEL_RUNWAY_PROVIDERS_DIR` — directory of custom/override provider JSON manifests (default `~/.config/model-runway/providers/`)
-- `MODEL_RUNWAY_BENCHMARKS` — path to `benchmarks.json`
-- `MODEL_RUNWAY_MAX_AGE` — default cache reuse duration (e.g. `90s`, `5m`, max `1h`)
-- `MODEL_RUNWAY_THEME` — TUI palette (`light`, `dark`, `system`)
-- `MODEL_RUNWAY_OPENCODE_GO_PI_AUTH` — set `1` to read Pi's `opencode-go` entry ahead of OpenCode's local store
-- `MODEL_RUNWAY_SNAPSHOT` — cache-format JSON snapshot file for offline testing
-- `MODEL_RUNWAY_CODEX_BINARY` — override path to the `codex` binary
+| Variable                           | Purpose                                                                  |
+| ---------------------------------- | ------------------------------------------------------------------------ |
+| `MODEL_RUNWAY_PROVIDERS_DIR`       | Directory of custom or override provider JSON manifests                  |
+| `MODEL_RUNWAY_BENCHMARKS`          | Path to `benchmarks.json`                                                |
+| `MODEL_RUNWAY_MAX_AGE`             | Default cache reuse duration (for example `90s`, `5m`, max `1h`)         |
+| `MODEL_RUNWAY_THEME`               | TUI palette (`light`, `dark`, or `system`)                               |
+| `MODEL_RUNWAY_OPENCODE_GO_PI_AUTH` | Set `1` to read Pi's `opencode-go` entry ahead of OpenCode's local store |
+| `MODEL_RUNWAY_SNAPSHOT`            | Cache-format JSON snapshot file for offline testing                      |
+| `MODEL_RUNWAY_CODEX_BINARY`        | Override path to the `codex` binary                                      |
 
 ## Development
 
@@ -145,9 +145,9 @@ pnpm run lint
 
 ## Credits
 
-Originally derived from [`quota-axi`](https://github.com/kunchenguid/quota-axi) by **Kun Chen**, who created the initial local provider quota reader, window-semantics interpretation, pace/runway calculations, and cache architecture.
+Originally derived from [`quota-axi`](https://github.com/kunchenguid/quota-axi) by **Kun Chen**, who created the initial local provider quota reader, window-semantics interpretation, pace and runway calculations, and cache architecture.
 
-`model-runway` builds substantially on that foundation — adding the `select` 5-stage model-selection pipeline, personal `benchmarks.json` capability discovery, the live `--tui` dashboard, `pi` credential integration, and a streamlined, zero-AXI distribution focused on coding agents and `bmad-herdr` workflows.
+`model-runway` adds the `select` model-selection pipeline, personal `benchmarks.json` capability discovery, the live `--tui` dashboard, `pi` credential integration, data-driven JSON provider manifests, and a standalone CLI without AXI/TOON dependencies for coding agents and `bmad-herdr` workflows.
 
 ## License
 
