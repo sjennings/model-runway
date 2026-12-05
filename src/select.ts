@@ -10,7 +10,16 @@ import {
   spendPriorityBand,
   spendPriorityOf,
 } from "./capability-models.js";
+import type { Discovery } from "./discovery.js";
+import {
+  DEFAULT_EFFORT_POLICY,
+  snapEffort,
+  targetEffortFor,
+  type Effort,
+  type EffortPolicy,
+} from "./effort.js";
 import { MODEL_CATALOG } from "./model-kb.js";
+import type { Rejection } from "./rejections.js";
 import {
   type BenchmarkSelectionConfig,
   type EffectiveAvailability,
@@ -57,6 +66,18 @@ export type SelectModelOptions = {
    * as `below_threshold`, without an `accountKey`.
    */
   unprobedBenchmarkScope?: readonly ProviderId[];
+  /** Difficulty-to-effort policy; defaults to `selection.effortPolicy`, then `balanced`. */
+  effortPolicy?: EffortPolicy;
+  /** Explicit target effort; overrides the policy. */
+  effort?: Effort;
+  /** Active launch refusals: a matching candidate is excluded as `rejected`. */
+  rejections?: readonly Rejection[];
+  /**
+   * Models each agent CLI offers. A candidate whose provider was discovered
+   * but does not list it is excluded as `not_offered`; discovered efforts
+   * stand in when the benchmark entry lists none. Omit to skip the check.
+   */
+  discovery?: Discovery;
 };
 
 /**
@@ -101,6 +122,16 @@ export function selectModel(
   const costAbsoluteTolerance = selection.costAbsoluteTolerance ?? 0;
   const allowDowngrade = options.allowDowngrade ?? false;
   const allowStale = options.allowStale ?? false;
+  const effortPolicy =
+    options.effortPolicy ?? selection.effortPolicy ?? DEFAULT_EFFORT_POLICY;
+  const targetEffort =
+    options.effort ?? targetEffortFor(options.difficulty, effortPolicy);
+  const rejected = new Set(
+    (options.rejections ?? []).map(
+      (rejection) => `${rejection.provider}\0${rejection.model}`,
+    ),
+  );
+  const discovery = options.discovery;
 
   const expanded = quota.providers.some((provider) => provider.accountKey);
   const providers = expanded
@@ -120,6 +151,9 @@ export function selectModel(
     allowDowngrade,
     allowStale,
     ...(options.seed !== undefined ? { seed: options.seed } : {}),
+    effortPolicy,
+    targetEffort,
+    discovery: discovery !== undefined,
   };
 
   // Stage 1: Capability & difficulty candidate set expanded across provider lanes.
@@ -130,6 +164,7 @@ export function selectModel(
   const gated: {
     candidate: CapabilityModelRecord;
     gateScope?: EffectiveAvailability;
+    launchCause?: SelectExcludedCause;
   }[] = providers.flatMap((provider) =>
     benchmarks.models
       .filter((entry) => {
@@ -145,23 +180,43 @@ export function selectModel(
           options.capability,
           bands,
           catalog,
+          selection.costBands,
         );
+        const offered = discovery?.get(entry.provider)?.models;
+        const efforts = entry.efforts ?? offered?.get(entry.id)?.efforts;
+        if (efforts !== undefined) {
+          candidate.effort = snapEffort(targetEffort, efforts);
+        }
+        const launchCause: SelectExcludedCause | undefined = rejected.has(
+          `${entry.provider}\0${entry.id}`,
+        )
+          ? "rejected"
+          : offered !== undefined && !offered.has(entry.id)
+            ? "not_offered"
+            : undefined;
         const gateScope = candidate.effective ?? accountScope(provider);
-        return gateScope ? { candidate, gateScope } : { candidate };
+        return {
+          candidate,
+          ...(gateScope ? { gateScope } : {}),
+          ...(launchCause ? { launchCause } : {}),
+        };
       }),
   );
 
   // Stage 2: Health & completion-risk gate. One cause function feeds both
   // the filter (no cause) and `excluded[]` (the first cause that applies).
-  const withCause = gated.map(({ candidate, gateScope }) => ({
+  // An agent that cannot launch the model rules it out before any quota check.
+  const withCause = gated.map(({ candidate, gateScope, launchCause }) => ({
     candidate,
-    healthCause: completionRiskCause(
-      candidate.state,
-      gateScope,
-      minRunwaySeconds,
-      minPercentRemaining,
-      allowStale,
-    ),
+    healthCause:
+      launchCause ??
+      completionRiskCause(
+        candidate.state,
+        gateScope,
+        minRunwaySeconds,
+        minPercentRemaining,
+        allowStale,
+      ),
   }));
   const stage2Survivors = withCause
     .filter(({ healthCause }) => healthCause === undefined)
@@ -461,33 +516,43 @@ function bandCandidates(
   return { winningQuotaPool, winningBand, reason };
 }
 
+/**
+ * The cost a pool is compared on: `averageTaskCost` when any candidate has
+ * one, else the blended list price when any has one. The two are never mixed
+ * in one comparison, since one is per task and the other per million tokens.
+ */
+type CostKey = "averageTaskCost" | "blendedPrice";
+
+function costKeyFor(
+  candidates: readonly CapabilityModelRecord[],
+): CostKey | undefined {
+  if (candidates.some((candidate) => candidate.averageTaskCost !== undefined))
+    return "averageTaskCost";
+  if (candidates.some((candidate) => candidate.blendedPrice !== undefined))
+    return "blendedPrice";
+  return undefined;
+}
+
 function buildCostDrawPool(
   winningQuotaPool: readonly CapabilityModelRecord[],
   costRelativeTolerance: number,
   costAbsoluteTolerance: number,
 ): CapabilityModelRecord[] {
+  const key = costKeyFor(winningQuotaPool);
+  if (key === undefined) return [...winningQuotaPool];
   let cheapest = Number.POSITIVE_INFINITY;
   for (const candidate of winningQuotaPool) {
-    if (
-      candidate.averageTaskCost !== undefined &&
-      candidate.averageTaskCost < cheapest
-    ) {
-      cheapest = candidate.averageTaskCost;
-    }
-  }
-
-  if (!Number.isFinite(cheapest)) {
-    return [...winningQuotaPool];
+    const cost = candidate[key];
+    if (cost !== undefined && cost < cheapest) cheapest = cost;
   }
 
   const ceiling =
     Math.max(cheapest * (1 + costRelativeTolerance), costAbsoluteTolerance) +
     FLOAT_EPSILON;
-  return winningQuotaPool.filter(
-    (candidate) =>
-      candidate.averageTaskCost !== undefined &&
-      candidate.averageTaskCost <= ceiling,
-  );
+  return winningQuotaPool.filter((candidate) => {
+    const cost = candidate[key];
+    return cost !== undefined && cost <= ceiling;
+  });
 }
 
 function runwayTierOf(candidate: CapabilityModelRecord): RunwayTier {
@@ -529,6 +594,14 @@ function compareCostAsc(
   }
   if (leftCost !== undefined) return -1;
   if (rightCost !== undefined) return 1;
+  // Neither has a task cost: fall back to the blended list price.
+  const leftPrice = left.blendedPrice;
+  const rightPrice = right.blendedPrice;
+  if (leftPrice !== undefined && rightPrice !== undefined) {
+    return leftPrice - rightPrice;
+  }
+  if (leftPrice !== undefined) return -1;
+  if (rightPrice !== undefined) return 1;
   return 0;
 }
 

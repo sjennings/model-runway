@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { COST_TIERS, isCostTier, type CostBands } from "./cost-tier.js";
+import { isEffortPolicy, parseEffort, type Effort } from "./effort.js";
 import { CliError } from "./errors.js";
 import { configDir, expandHome } from "./lib/user-config.js";
 import { isProviderId, registeredProviderIds } from "./providers/index.js";
@@ -25,7 +27,12 @@ const SELECTION_KEY_SET = new Set<string>([
   "spendPriorityBorderMargin",
   "costRelativeTolerance",
   "costAbsoluteTolerance",
+  "costBands",
+  "effortPolicy",
+  "reservationTtlSeconds",
+  "reservationBuffers",
 ]);
+const BUFFER_EFFORT_KEYS = new Set<string>(["low", "medium", "high", "xhigh"]);
 const SPEND_PRIORITY_BAND_KEYS = new Set<string>(["surplus", "tight"]);
 
 /** Default selection thresholds applied when `selection` fields are omitted. */
@@ -344,7 +351,105 @@ function validateSelection(
     spendPriorityBorderMargin,
     costRelativeTolerance,
     costAbsoluteTolerance,
+    ...validateDispatchSettings(raw, sourcePath),
   };
+}
+
+/** The optional cost-tier, effort and reservation settings of `selection`. */
+function validateDispatchSettings(
+  raw: Record<string, unknown>,
+  sourcePath?: string,
+): Partial<BenchmarkSelectionConfig> {
+  const result: Partial<BenchmarkSelectionConfig> = {};
+  if (raw.costBands !== undefined) {
+    const bands = raw.costBands;
+    if (
+      !Array.isArray(bands) ||
+      bands.length !== 3 ||
+      !bands.every(
+        (value) =>
+          typeof value === "number" && value > 0 && Number.isFinite(value),
+      ) ||
+      !(bands[0] < bands[1] && bands[1] < bands[2])
+    ) {
+      throw validationError(
+        sourcePath,
+        "`selection.costBands` must be three ascending positive numbers, e.g. [1, 5, 12]",
+      );
+    }
+    result.costBands = [bands[0], bands[1], bands[2]] as CostBands;
+  }
+  if (raw.effortPolicy !== undefined) {
+    if (!isEffortPolicy(raw.effortPolicy)) {
+      throw validationError(
+        sourcePath,
+        "`selection.effortPolicy` must be efficient, balanced, or quality",
+      );
+    }
+    result.effortPolicy = raw.effortPolicy;
+  }
+  if (raw.reservationTtlSeconds !== undefined) {
+    const ttl = validateNonNegativeNumber(
+      raw.reservationTtlSeconds,
+      "selection.reservationTtlSeconds",
+      sourcePath,
+    );
+    if (ttl <= 0) {
+      throw validationError(
+        sourcePath,
+        "`selection.reservationTtlSeconds` must be greater than 0",
+      );
+    }
+    result.reservationTtlSeconds = ttl;
+  }
+  if (raw.reservationBuffers !== undefined) {
+    if (!isPlainObject(raw.reservationBuffers)) {
+      throw validationError(
+        sourcePath,
+        "`selection.reservationBuffers` must be an object keyed by cost tier",
+      );
+    }
+    const buffers: NonNullable<BenchmarkSelectionConfig["reservationBuffers"]> =
+      {};
+    for (const [tier, row] of Object.entries(raw.reservationBuffers)) {
+      if (!isCostTier(tier)) {
+        throw validationError(
+          sourcePath,
+          `\`selection.reservationBuffers.${tier}\` is not a cost tier (${COST_TIERS.join(", ")})`,
+        );
+      }
+      if (!isPlainObject(row)) {
+        throw validationError(
+          sourcePath,
+          `\`selection.reservationBuffers.${tier}\` must be an object keyed by effort`,
+        );
+      }
+      const cells: Record<string, number> = {};
+      for (const [effort, points] of Object.entries(row)) {
+        if (!BUFFER_EFFORT_KEYS.has(effort)) {
+          throw validationError(
+            sourcePath,
+            `\`selection.reservationBuffers.${tier}.${effort}\` must be low, medium, high, or xhigh`,
+          );
+        }
+        const value = validateNonNegativeNumber(
+          points,
+          `selection.reservationBuffers.${tier}.${effort}`,
+          sourcePath,
+        );
+        if (value > 100) {
+          throw validationError(
+            sourcePath,
+            `\`selection.reservationBuffers.${tier}.${effort}\` must be at most 100`,
+          );
+        }
+        cells[effort] = value;
+      }
+      buffers[tier] = cells;
+    }
+    result.reservationBuffers = buffers;
+  }
+  return result;
 }
 
 function validateModels(
@@ -471,6 +576,37 @@ function validateModels(
       );
     }
 
+    const pricing = validatePricing(item.pricing, prefix, sourcePath);
+
+    if (item.costTier !== undefined && !isCostTier(item.costTier)) {
+      throw validationError(
+        sourcePath,
+        `\`${prefix}.costTier\` must be one of ${COST_TIERS.join(", ")}`,
+      );
+    }
+    const costTier = item.costTier;
+
+    let efforts: Effort[] | undefined;
+    if (item.efforts !== undefined) {
+      if (!Array.isArray(item.efforts)) {
+        throw validationError(
+          sourcePath,
+          `\`${prefix}.efforts\` must be an array of effort names`,
+        );
+      }
+      efforts = item.efforts.map((value, effortIndex) => {
+        const effort =
+          typeof value === "string" ? parseEffort(value) : undefined;
+        if (effort === undefined) {
+          throw validationError(
+            sourcePath,
+            `\`${prefix}.efforts[${effortIndex}]\` must be one of none, minimal, low, medium, high, xhigh, max`,
+          );
+        }
+        return effort;
+      });
+    }
+
     entries.push({
       provider,
       id,
@@ -479,10 +615,47 @@ function validateModels(
       ...(windowIds !== undefined ? { windowIds } : {}),
       scores,
       ...(averageTaskCost !== undefined ? { averageTaskCost } : {}),
+      ...(pricing !== undefined ? { pricing } : {}),
+      ...(costTier !== undefined ? { costTier } : {}),
+      ...(efforts !== undefined ? { efforts } : {}),
     });
   }
 
   return entries;
+}
+
+function validatePricing(
+  raw: unknown,
+  prefix: string,
+  sourcePath?: string,
+): BenchmarkModelEntry["pricing"] {
+  if (raw === undefined) return undefined;
+  if (!isPlainObject(raw)) {
+    throw validationError(
+      sourcePath,
+      `\`${prefix}.pricing\` must be an object with inputPerM and outputPerM`,
+    );
+  }
+  for (const key of Object.keys(raw)) {
+    if (key !== "inputPerM" && key !== "outputPerM") {
+      throw validationError(
+        sourcePath,
+        `\`${prefix}.pricing.${key}\` is not a supported pricing field`,
+      );
+    }
+  }
+  return {
+    inputPerM: validateNonNegativeNumber(
+      raw.inputPerM,
+      `${prefix}.pricing.inputPerM`,
+      sourcePath,
+    ),
+    outputPerM: validateNonNegativeNumber(
+      raw.outputPerM,
+      `${prefix}.pricing.outputPerM`,
+      sourcePath,
+    ),
+  };
 }
 
 function validateFiniteNumber(

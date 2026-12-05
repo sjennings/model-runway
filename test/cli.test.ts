@@ -3048,7 +3048,7 @@ describe("CLI plumbing", () => {
   it("prints the top-level help for --help", async () => {
     const output = await capture(["--help"]);
     expect(output).toContain(
-      "usage: model-runway [quota|auth|models|select] [flags]",
+      "usage: model-runway [quota|auth|models|select|release|reservations|reject|rejections] [flags]",
     );
     expect(process.exitCode).toBeUndefined();
   });
@@ -3056,7 +3056,7 @@ describe("CLI plumbing", () => {
   it("prints the top-level help for legacy -h", async () => {
     const output = await capture(["auth", "-h"]);
     expect(output).toContain(
-      "usage: model-runway [quota|auth|models|select] [flags]",
+      "usage: model-runway [quota|auth|models|select|release|reservations|reject|rejections] [flags]",
     );
     expect(process.exitCode).toBeUndefined();
   });

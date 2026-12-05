@@ -1,6 +1,17 @@
+import {
+  EFFORT_POLICIES,
+  isEffortPolicy,
+  parseEffort,
+  type Effort,
+  type EffortPolicy,
+} from "./effort.js";
 import { CliError } from "./errors.js";
 import { modelCatalogProviderIds } from "./models.js";
-import { parseProviders, registeredProviderIds } from "./providers/index.js";
+import {
+  isProviderId,
+  parseProviders,
+  registeredProviderIds,
+} from "./providers/index.js";
 import { TUI_THEME_SETTINGS, type TuiThemeSetting } from "./tui.js";
 import {
   type CapabilitySortKey,
@@ -82,6 +93,14 @@ export type SelectFlags = QuotaFlags & {
   allowStale: boolean;
   minRunwaySeconds?: number;
   seed?: number;
+  effort?: Effort;
+  effortPolicy?: EffortPolicy;
+  /** Record a hold on the selected model's quota windows. */
+  reserve: boolean;
+  /** Caller's id for the dispatch; implies `reserve`. */
+  dispatchId?: string;
+  /** Check models against each agent CLI's cached model list. */
+  discovery: boolean;
 };
 
 type CommonFlags = ModelsFlags & {
@@ -215,7 +234,8 @@ export function parseModelsFlags(args: string[]): ModelsFlags {
 
 /** Parse flags accepted by the `select` model-selection command. */
 export function parseSelectFlags(args: string[]): SelectFlags {
-  const flags = parseCommonFlags(args, registeredProviderIds());
+  const dispatch = extractSelectDispatchFlags(args);
+  const flags = parseCommonFlags(dispatch.rest, registeredProviderIds());
   rejectQuotaOnlyFlags(flags);
   if (
     flags.intelligence !== undefined ||
@@ -248,7 +268,352 @@ export function parseSelectFlags(args: string[]): SelectFlags {
     ...flags,
     capability: flags.capability,
     difficulty: flags.difficulty,
+    ...(dispatch.effort !== undefined ? { effort: dispatch.effort } : {}),
+    ...(dispatch.effortPolicy !== undefined
+      ? { effortPolicy: dispatch.effortPolicy }
+      : {}),
+    reserve: dispatch.reserve || dispatch.dispatchId !== undefined,
+    ...(dispatch.dispatchId !== undefined
+      ? { dispatchId: dispatch.dispatchId }
+      : {}),
+    discovery: dispatch.discovery,
   };
+}
+
+/** Read a `--flag value` or `--flag=value` pair at `index`, if `arg` is `name`. */
+function flagValue(
+  args: string[],
+  index: number,
+  name: string,
+): { value: string | undefined; consumed: number } | undefined {
+  const arg = args[index]!;
+  if (arg === name) return { value: args[index + 1], consumed: 2 };
+  if (arg.startsWith(`${name}=`))
+    return { value: arg.slice(name.length + 1), consumed: 1 };
+  return undefined;
+}
+
+function requireValue(
+  name: string,
+  value: string | undefined,
+  hint: string,
+): string {
+  const trimmed = value?.trim();
+  if (
+    !trimmed ||
+    (value !== undefined && value.startsWith("--") && !trimmed.includes("="))
+  ) {
+    throw new CliError(`${name} requires ${hint}`, "VALIDATION_ERROR", [
+      `Pass ${name}=... if the value begins with --`,
+    ]);
+  }
+  return trimmed;
+}
+
+/**
+ * Pull the dispatch flags only `select` accepts (`--effort`,
+ * `--effort-policy`, `--reserve`, `--dispatch`, `--no-discovery`) out of
+ * `args`, so every other command still rejects them as unknown.
+ */
+function extractSelectDispatchFlags(args: string[]): {
+  rest: string[];
+  effort?: Effort;
+  effortPolicy?: EffortPolicy;
+  reserve: boolean;
+  dispatchId?: string;
+  discovery: boolean;
+} {
+  const rest: string[] = [];
+  let effort: Effort | undefined;
+  let effortPolicy: EffortPolicy | undefined;
+  let reserve = false;
+  let dispatchId: string | undefined;
+  let discovery = true;
+  for (let index = 0; index < args.length; ) {
+    const arg = args[index]!;
+    if (arg === "--reserve") {
+      reserve = true;
+      index++;
+      continue;
+    }
+    if (arg === "--no-discovery") {
+      discovery = false;
+      index++;
+      continue;
+    }
+    const effortFlag = flagValue(args, index, "--effort");
+    if (effortFlag) {
+      const raw = requireValue(
+        "--effort",
+        effortFlag.value,
+        "none, minimal, low, medium, high, xhigh, or max",
+      );
+      effort = parseEffort(raw);
+      if (effort === undefined) {
+        throw new CliError(
+          "--effort requires none, minimal, low, medium, high, xhigh, or max",
+          "VALIDATION_ERROR",
+          ["Pass --effort high, or omit it to derive effort from --difficulty"],
+        );
+      }
+      index += effortFlag.consumed;
+      continue;
+    }
+    const policyFlag = flagValue(args, index, "--effort-policy");
+    if (policyFlag) {
+      const raw = requireValue(
+        "--effort-policy",
+        policyFlag.value,
+        EFFORT_POLICIES.join(", "),
+      );
+      if (!isEffortPolicy(raw)) {
+        throw new CliError(
+          `--effort-policy requires ${EFFORT_POLICIES.join(", ")}`,
+          "VALIDATION_ERROR",
+          ["Pass --effort-policy balanced"],
+        );
+      }
+      effortPolicy = raw;
+      index += policyFlag.consumed;
+      continue;
+    }
+    const dispatchFlag = flagValue(args, index, "--dispatch");
+    if (dispatchFlag) {
+      dispatchId = requireValue("--dispatch", dispatchFlag.value, "an id");
+      index += dispatchFlag.consumed;
+      continue;
+    }
+    rest.push(arg);
+    index++;
+  }
+  if (effort !== undefined && effortPolicy !== undefined) {
+    throw new CliError(
+      "--effort and --effort-policy are mutually exclusive",
+      "VALIDATION_ERROR",
+      ["Pass --effort for a fixed effort, or --effort-policy to derive it"],
+    );
+  }
+  return {
+    rest,
+    ...(effort !== undefined ? { effort } : {}),
+    ...(effortPolicy !== undefined ? { effortPolicy } : {}),
+    reserve,
+    ...(dispatchId !== undefined ? { dispatchId } : {}),
+    discovery,
+  };
+}
+
+export type ReleaseFlags = {
+  id?: string;
+  dispatchId?: string;
+  all: boolean;
+  json: boolean;
+};
+
+/** `release <reservation-id> | --dispatch <id> | --all [--json]`. */
+export function parseReleaseFlags(args: string[]): ReleaseFlags {
+  let id: string | undefined;
+  let dispatchId: string | undefined;
+  let all = false;
+  let json = false;
+  for (let index = 0; index < args.length; ) {
+    const arg = args[index]!;
+    if (arg === "--all") {
+      all = true;
+      index++;
+      continue;
+    }
+    if (arg === "--json") {
+      json = true;
+      index++;
+      continue;
+    }
+    const dispatchFlag = flagValue(args, index, "--dispatch");
+    if (dispatchFlag) {
+      dispatchId = requireValue("--dispatch", dispatchFlag.value, "an id");
+      index += dispatchFlag.consumed;
+      continue;
+    }
+    if (!arg.startsWith("-") && id === undefined) {
+      id = arg;
+      index++;
+      continue;
+    }
+    throw new CliError(`unknown argument: ${arg}`, "VALIDATION_ERROR", [
+      "Run `model-runway release <reservation-id>`, `--dispatch <id>`, or `--all`",
+    ]);
+  }
+  const chosen = [id !== undefined, dispatchId !== undefined, all].filter(
+    Boolean,
+  ).length;
+  if (chosen !== 1) {
+    throw new CliError(
+      "release requires exactly one of <reservation-id>, --dispatch <id>, or --all",
+      "VALIDATION_ERROR",
+      ["Run `model-runway reservations` to list active reservations"],
+    );
+  }
+  return {
+    ...(id !== undefined ? { id } : {}),
+    ...(dispatchId !== undefined ? { dispatchId } : {}),
+    all,
+    json,
+  };
+}
+
+export type RejectFlags = {
+  provider?: ProviderId;
+  model?: string;
+  message?: string;
+  /** File holding the agent's output, or `-` for stdin. */
+  fromOutput?: string;
+  ttlSeconds?: number;
+  clear: boolean;
+  json: boolean;
+};
+
+/**
+ * `reject --provider <p> --model <id> [--message <text> | --from-output <file|->] [--for <dur>]`
+ * or `reject --clear [--provider <p>] [--model <id>]`.
+ */
+export function parseRejectFlags(args: string[]): RejectFlags {
+  let provider: ProviderId | undefined;
+  let model: string | undefined;
+  let message: string | undefined;
+  let fromOutput: string | undefined;
+  let ttlSeconds: number | undefined;
+  let clear = false;
+  let json = false;
+  for (let index = 0; index < args.length; ) {
+    const arg = args[index]!;
+    if (arg === "--clear") {
+      clear = true;
+      index++;
+      continue;
+    }
+    if (arg === "--json") {
+      json = true;
+      index++;
+      continue;
+    }
+    const providerFlag = flagValue(args, index, "--provider");
+    if (providerFlag) {
+      const value = requireValue(
+        "--provider",
+        providerFlag.value,
+        "a provider",
+      );
+      if (value.includes(",") || !isProviderId(value)) {
+        throw new CliError(
+          "--provider requires exactly one provider",
+          "VALIDATION_ERROR",
+          [`Supported providers: ${registeredProviderIds().join(", ")}`],
+        );
+      }
+      provider = value;
+      index += providerFlag.consumed;
+      continue;
+    }
+    const modelFlag = flagValue(args, index, "--model");
+    if (modelFlag) {
+      model = requireValue("--model", modelFlag.value, "a model id");
+      index += modelFlag.consumed;
+      continue;
+    }
+    const messageFlag = flagValue(args, index, "--message");
+    if (messageFlag) {
+      message = requireValue("--message", messageFlag.value, "text");
+      index += messageFlag.consumed;
+      continue;
+    }
+    const outputFlag = flagValue(args, index, "--from-output");
+    if (outputFlag) {
+      fromOutput =
+        outputFlag.value?.trim() === "-"
+          ? "-"
+          : requireValue("--from-output", outputFlag.value, "a file or -");
+      index += outputFlag.consumed;
+      continue;
+    }
+    const forFlag = flagValue(args, index, "--for");
+    if (forFlag) {
+      const seconds = parseDurationSeconds(forFlag.value);
+      if (seconds === undefined || seconds <= 0) {
+        throw new CliError(
+          "--for requires a duration such as 30m, 6h, or 24h",
+          "VALIDATION_ERROR",
+          ["Omit --for to keep the default of 24h"],
+        );
+      }
+      ttlSeconds = seconds;
+      index += forFlag.consumed;
+      continue;
+    }
+    throw new CliError(`unknown argument: ${arg}`, "VALIDATION_ERROR", [
+      "Run `model-runway reject --provider <p> --model <id> --message <text>`",
+    ]);
+  }
+  if (clear) {
+    if (
+      message !== undefined ||
+      fromOutput !== undefined ||
+      ttlSeconds !== undefined
+    ) {
+      throw new CliError(
+        "--clear takes only --provider and --model",
+        "VALIDATION_ERROR",
+        [
+          "Run `model-runway reject --clear --provider codex --model gpt-6-sol`",
+        ],
+      );
+    }
+  } else {
+    if (provider === undefined || model === undefined) {
+      throw new CliError(
+        "reject requires --provider and --model",
+        "VALIDATION_ERROR",
+        [
+          "Run `model-runway reject --provider codex --model gpt-6-sol --from-output worker.log`",
+        ],
+      );
+    }
+    if (message !== undefined && fromOutput !== undefined) {
+      throw new CliError(
+        "--message and --from-output are mutually exclusive",
+        "VALIDATION_ERROR",
+        [
+          "Pass the agent's output with --from-output, or a note with --message",
+        ],
+      );
+    }
+  }
+  return {
+    ...(provider !== undefined ? { provider } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(message !== undefined ? { message } : {}),
+    ...(fromOutput !== undefined ? { fromOutput } : {}),
+    ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+    clear,
+    json,
+  };
+}
+
+/** `reservations [--json]` and `rejections [--json]`. */
+export function parseListFlags(
+  args: string[],
+  command: string,
+): { json: boolean } {
+  let json = false;
+  for (const arg of args) {
+    if (arg === "--json") {
+      json = true;
+      continue;
+    }
+    throw new CliError(`unknown argument: ${arg}`, "VALIDATION_ERROR", [
+      `Run \`model-runway ${command} --json\``,
+    ]);
+  }
+  return { json };
 }
 
 function rejectSelectOnlyFlags(flags: CommonFlags): void {

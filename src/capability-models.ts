@@ -2,6 +2,11 @@ import {
   DEFAULT_SELECTION_CONFIG,
   resolveDifficultyThreshold,
 } from "./benchmarks.js";
+import {
+  DEFAULT_COST_BANDS,
+  resolveCostTier,
+  type CostBands,
+} from "./cost-tier.js";
 import { MODEL_CATALOG } from "./model-kb.js";
 import {
   compareModelIdentity,
@@ -266,6 +271,7 @@ export function createCapabilityModelsResponse(
             options.capability,
             bands,
             catalog,
+            benchmarks.selection?.costBands,
           ),
         ),
     )
@@ -312,6 +318,7 @@ export function buildCapabilityModelRecord(
   capability: string,
   bands: SpendPriorityBands,
   catalog: ModelCatalog = MODEL_CATALOG,
+  costBands: CostBands = DEFAULT_COST_BANDS,
 ): CapabilityModelRecord {
   const effective = resolveBenchmarkAvailability(entry, provider, catalog);
   const catalogEntry = findCatalogEntry(entry, catalog);
@@ -339,6 +346,7 @@ export function buildCapabilityModelRecord(
     ...(entry.averageTaskCost !== undefined
       ? { averageTaskCost: entry.averageTaskCost }
       : {}),
+    ...resolveCostTier(entry, costBands),
     band,
     quotaScopes: effective ? [effective.scope] : [],
     ...(effective ? { effective } : {}),

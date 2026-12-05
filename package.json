@@ -30,6 +30,7 @@
     "providers",
     "docs",
     "LICENSE",
+    "NOTICE",
     "README.md"
   ],
   "scripts": {

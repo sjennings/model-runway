@@ -1,0 +1,20 @@
+model-runway
+Copyright (c) 2026 Kun Chen
+Copyright (c) 2026 Scott Jennings
+
+model-runway is licensed under the MIT License (see LICENSE).
+
+Portions adapted from OrcaCompass (https://github.com/manomilano/orca-compass),
+Copyright 2026 Vittorio Emanuel Deian, licensed under the Apache License,
+Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0):
+
+- src/effort.ts: the effort ladder, provider spellings, effort snapping, and
+  the difficulty-to-effort policy table.
+- src/cost-tier.ts: the 3:1 blended price and the [1, 5, 12] cost bands.
+- src/reservations.ts: the per-tier, per-effort reservation buffer table and
+  the rule that a hold ends once reported usage covers it.
+- src/rejections.ts: the agent CLI model-refusal patterns and line cleanup.
+- src/discovery.ts: the Codex, Claude Code, and grok model-cache locations
+  and formats.
+
+These portions were modified to fit model-runway's selection pipeline.

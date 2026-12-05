@@ -22,6 +22,50 @@ export {
 } from "./models.js";
 export { selectModel, type SelectModelOptions } from "./select.js";
 export {
+  COST_TIERS,
+  DEFAULT_COST_BANDS,
+  blendedPrice,
+  costTierForPrice,
+  resolveCostTier,
+  type CostBands,
+  type CostTier,
+  type ModelPricing,
+} from "./cost-tier.js";
+export {
+  DIFFICULTY_EFFORT,
+  EFFORT_LADDER,
+  EFFORT_POLICIES,
+  parseEffort,
+  snapEffort,
+  targetEffortFor,
+  type Effort,
+  type EffortPolicy,
+} from "./effort.js";
+export {
+  DISCOVERABLE_PROVIDERS,
+  discoverModels,
+  type DiscoveredModel,
+  type Discovery,
+  type ProviderDiscovery,
+} from "./discovery.js";
+export {
+  activeRejections,
+  clearRejections,
+  findRejection,
+  recordRejection,
+  type Rejection,
+} from "./rejections.js";
+export {
+  DEFAULT_RESERVATION_BUFFERS,
+  applyReservations,
+  listReservations,
+  releaseReservations,
+  reservationPoints,
+  withReservations,
+  type HeldWindow,
+  type Reservation,
+} from "./reservations.js";
+export {
   getLoadedManifests,
   getProviderManifest,
   isProviderId,

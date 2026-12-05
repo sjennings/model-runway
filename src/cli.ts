@@ -2,6 +2,10 @@ import {
   authCommand,
   modelsCommand,
   quotaCommand,
+  rejectCommand,
+  rejectionsCommand,
+  releaseCommand,
+  reservationsCommand,
   selectCommand,
   type QuotaContext,
 } from "./commands.js";
@@ -13,13 +17,18 @@ export const DESCRIPTION =
   "Report local agent-provider quota windows and select models by capability and headroom.";
 
 export function renderTopHelp(): string {
-  return `usage: model-runway [quota|auth|models|select] [flags]
+  return `usage: model-runway [quota|auth|models|select|release|reservations|reject|rejections] [flags]
 
 commands:
   quota (default)   Report local quota windows, pace, and runway
   auth              Inspect local auth sources without printing secrets
   models            Join model catalog or personal capability benchmarks with quota
   select            Pick a ready model by capability, difficulty, runway, and cost
+  release           End a select --reserve hold: <id>, --dispatch <id>, or --all
+  reservations      List active select --reserve holds
+  reject            Record that an agent refused a model (--provider, --model,
+                    --message <text> | --from-output <file|->, --for <dur>; --clear)
+  rejections        List active model refusals
 
 flags:
   --provider <${registeredProviderIds().join(",")}>
@@ -45,6 +54,11 @@ flags:
   --allow-stale
   --min-runway <dur>
   --seed <n>
+  --effort <level>          select: fixed effort (none..max) instead of the policy
+  --effort-policy <policy>  select: efficient, balanced, or quality
+  --reserve                 select: hold quota on the pick for parallel dispatch
+  --dispatch <id>           select: name the hold (implies --reserve)
+  --no-discovery            select: skip the agent CLI model-list check
   -h, --help
   -v, --version
 
@@ -60,6 +74,8 @@ examples:
   model-runway auth
   model-runway models --capability coding --difficulty medium --sort score
   model-runway select --capability coding --difficulty medium --json
+  model-runway select --capability coding --difficulty high --dispatch task-42 --json
+  model-runway release --dispatch task-42
 `;
 }
 
@@ -72,7 +88,16 @@ type MainOptions = {
   binPath?: string;
 };
 
-const COMMANDS = new Set(["quota", "auth", "models", "select"]);
+const COMMANDS = new Set([
+  "quota",
+  "auth",
+  "models",
+  "select",
+  "release",
+  "reservations",
+  "reject",
+  "rejections",
+]);
 
 export async function main(options: MainOptions = {}): Promise<void> {
   const binPath = options.binPath ?? process.argv[1] ?? "model-runway";
@@ -121,6 +146,18 @@ export async function main(options: MainOptions = {}): Promise<void> {
         break;
       case "select":
         output = await selectCommand(rest, context);
+        break;
+      case "release":
+        output = releaseCommand(rest);
+        break;
+      case "reservations":
+        output = reservationsCommand(rest);
+        break;
+      case "reject":
+        output = rejectCommand(rest);
+        break;
+      case "rejections":
+        output = rejectionsCommand(rest);
         break;
       default:
         throw new CliError(
@@ -194,6 +231,13 @@ const VALUE_TAKING_FLAGS = new Set([
   "--benchmarks",
   "--min-runway",
   "--seed",
+  "--effort",
+  "--effort-policy",
+  "--dispatch",
+  "--model",
+  "--message",
+  "--from-output",
+  "--for",
 ]);
 
 function findTopFlag(

@@ -1034,3 +1034,172 @@ describe("select CLI pins every stage", () => {
     }
   });
 });
+
+describe("select dispatch: reservations, rejections, effort", () => {
+  const originalCache = process.env.XDG_CACHE_HOME;
+  afterEach(() => {
+    process.env.XDG_CACHE_HOME = originalCache;
+  });
+
+  function setup(): string {
+    const dir = makeTempDir();
+    process.env.XDG_CACHE_HOME = join(dir, "cache");
+    process.env.MODEL_RUNWAY_BENCHMARKS = writeBenchmarks(dir, {
+      thresholds: { coding: { low: 10, medium: 20, high: 30 } },
+      models: [
+        {
+          provider: "claude",
+          id: "claude-a",
+          scores: { coding: 40 },
+          pricing: { inputPerM: 3, outputPerM: 15 },
+          efforts: ["low", "medium", "high"],
+        },
+      ],
+    });
+    PROVIDERS.claude = adapter(
+      freshSurplusQuota("claude", { percentRemaining: 60 }),
+    );
+    return dir;
+  }
+
+  it("holds quota for a dispatch, shows it to the next select, and releases it", async () => {
+    setup();
+    const first = JSON.parse(
+      await capture([
+        "select",
+        "--capability",
+        "coding",
+        "--difficulty",
+        "high",
+        "--dispatch",
+        "t1",
+        "--json",
+      ]),
+    );
+    expect(first.selected.id).toBe("claude-a");
+    expect(first.selected.costTier).toBe("premium");
+    expect(first.selected.effort).toBe("high");
+    expect(first.query.targetEffort).toBe("high");
+    expect(first.reservation).toMatchObject({
+      dispatchId: "t1",
+      provider: "claude",
+      model: "claude-a",
+      points: 2.5,
+      windows: [{ id: "seven_day", baselinePercentUsed: 40 }],
+    });
+    expect(first.held).toBeUndefined();
+
+    const second = JSON.parse(
+      await capture([
+        "select",
+        "--capability",
+        "coding",
+        "--difficulty",
+        "high",
+        "--json",
+      ]),
+    );
+    expect(second.held).toEqual([
+      expect.objectContaining({
+        provider: "claude",
+        windowId: "seven_day",
+        heldPercentPoints: 2.5,
+      }),
+    ]);
+    expect(second.selected.effective.effectivePercentRemaining).toBe(57.5);
+    expect(second.reservation).toBeUndefined();
+
+    expect(await capture(["reservations"])).toContain("t1");
+    const released = JSON.parse(
+      await capture(["release", "--dispatch", "t1", "--json"]),
+    );
+    expect(released.released).toHaveLength(1);
+    expect(await capture(["reservations"])).toBe(
+      "reservations: no active reservations\n",
+    );
+  });
+
+  it("records a refusal found in agent output and excludes the model", async () => {
+    const dir = setup();
+    const log = join(dir, "worker.log");
+    writeFileSync(
+      log,
+      "booting\nThere's an issue with the selected model (claude-a). It may not exist or you may not have access to it.\n",
+    );
+    const recorded = JSON.parse(
+      await capture([
+        "reject",
+        "--provider",
+        "claude",
+        "--model",
+        "claude-a",
+        "--from-output",
+        log,
+        "--json",
+      ]),
+    );
+    expect(recorded.rejected.message).toMatch(
+      /issue with the selected model \(claude-a\)/,
+    );
+
+    const response = JSON.parse(
+      await capture([
+        "select",
+        "--capability",
+        "coding",
+        "--difficulty",
+        "low",
+        "--json",
+      ]),
+    );
+    expect(response.selected).toBeNull();
+    expect(response.excluded).toEqual([
+      { provider: "claude", id: "claude-a", cause: "rejected" },
+    ]);
+
+    expect(await capture(["reject", "--clear"])).toBe("cleared: 1\n");
+  });
+
+  it("records nothing when the output holds no refusal of the model", async () => {
+    const dir = setup();
+    const log = join(dir, "worker.log");
+    writeFileSync(log, "tests failed\n");
+    const output = await capture([
+      "reject",
+      "--provider",
+      "claude",
+      "--model",
+      "claude-a",
+      "--from-output",
+      log,
+    ]);
+    expect(output).toContain("rejected: none");
+    expect(await capture(["rejections"])).toBe(
+      "rejections: no active rejections\n",
+    );
+  });
+
+  it("keeps the dispatch flags select-only and validates them", async () => {
+    setup();
+    expect(
+      await capture(["models", "--capability", "coding", "--reserve"]),
+    ).toContain("unknown argument: --reserve");
+    expect(process.exitCode).toBe(2);
+    process.exitCode = undefined;
+    expect(
+      await capture([
+        "select",
+        "--capability",
+        "coding",
+        "--difficulty",
+        "low",
+        "--effort",
+        "ultra",
+      ]),
+    ).toContain("--effort requires");
+    process.exitCode = undefined;
+    expect(await capture(["release"])).toContain(
+      "release requires exactly one of",
+    );
+  });
+});

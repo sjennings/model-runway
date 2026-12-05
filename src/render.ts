@@ -828,8 +828,21 @@ export function renderSelectToon(
     ...response.fallbacks,
   ];
   const hasCost = allRows.some((model) => model.averageTaskCost !== undefined);
-  const selectRow = (model: CapabilityModelRecord) =>
-    capabilityModelRow(model, hasCost, false);
+  const hasCostTier = allRows.some((model) => model.costTier !== undefined);
+  const hasEffort = allRows.some((model) => model.effort !== undefined);
+  const selectRow = (model: CapabilityModelRecord) => ({
+    ...capabilityModelRow(model, hasCost, false),
+    ...(hasCostTier ? { costTier: model.costTier ?? UNKNOWN } : {}),
+    // A model whose efforts are unknown is launched at the target effort.
+    ...(hasEffort
+      ? {
+          effort:
+            model.effort === undefined
+              ? response.query.targetEffort
+              : (model.effort ?? NONE),
+        }
+      : {}),
+  });
 
   const blocks = [
     encode({
@@ -842,6 +855,8 @@ export function renderSelectToon(
       threshold: response.query.threshold,
       reason: response.reason,
       band: response.band ?? NONE,
+      targetEffort: response.query.targetEffort,
+      effortPolicy: response.query.effortPolicy,
       ...(response.downgraded ? { downgraded: true } : {}),
       ...(response.query.seed !== undefined
         ? { seed: response.query.seed }
@@ -853,6 +868,38 @@ export function renderSelectToon(
     encode({ pool: response.pool.map(selectRow) }),
     encode({ fallbacks: response.fallbacks.map(selectRow) }),
   ];
+  if (response.reservation) {
+    const reservation = response.reservation;
+    blocks.push(
+      encode({
+        reservation: {
+          id: reservation.id,
+          ...(reservation.dispatchId
+            ? { dispatchId: reservation.dispatchId }
+            : {}),
+          points: reservation.points,
+          windows:
+            reservation.windows.map(({ id }) => id).join(ID_SEPARATOR) || NONE,
+          expiresAt: reservation.expiresAt,
+        },
+      }),
+    );
+  }
+  if (response.held && response.held.length > 0) {
+    blocks.push(
+      encode({
+        held: response.held.map((row) => ({
+          provider: row.provider,
+          ...(row.accountKey !== undefined
+            ? { accountKey: row.accountKey }
+            : {}),
+          windowId: row.windowId,
+          heldPercentPoints: row.heldPercentPoints,
+          reservations: row.reservationIds.length,
+        })),
+      }),
+    );
+  }
   if (response.excluded) {
     const withAccount = response.excluded.some(
       (row) => row.accountKey !== undefined,
@@ -924,6 +971,16 @@ function selectRemedyHints(response: SelectResponse): string[] {
   if (causes.has("auth_required")) {
     hints.push(
       "Run `model-runway auth` to see where each auth_required lane's credential is read, then sign in with that vendor's own CLI",
+    );
+  }
+  if (causes.has("rejected")) {
+    hints.push(
+      "Run `model-runway rejections` to see each refusal; `model-runway reject --clear --provider <p> --model <id>` offers a model again",
+    );
+  }
+  if (causes.has("not_offered")) {
+    hints.push(
+      "A not_offered model is missing from its agent CLI's cached model list; check the id in benchmarks.json, or pass --no-discovery",
     );
   }
   if (causes.has("stale") && !response.query.allowStale) {

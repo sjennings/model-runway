@@ -70,3 +70,4 @@ delete process.env.OPENCODE_DB;
 // Theme tests inject the OS probe and opt in themselves; never inherit a
 // system-theme request that would read the developer's appearance settings.
 delete process.env.MODEL_RUNWAY_THEME;
+process.env.MODEL_RUNWAY_DISCOVERY = "0";

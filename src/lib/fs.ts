@@ -127,6 +127,11 @@ export function claudeKeychainAccessMarkerPath(
   );
 }
 
+/** A model-runway state file (ledgers) in the cache directory. */
+export function stateFilePath(name: string): string {
+  return join(cacheDirPath(), name);
+}
+
 function cacheDirPath(): string {
   const base = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
   return join(base, "model-runway");

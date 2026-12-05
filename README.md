@@ -58,6 +58,40 @@ model-runway select --capability coding --difficulty medium --max-age 5m --json
 
 `model-runway select` filters out unhealthy or stale lanes, deduplicates models sharing a quota scope by cost, bands candidates by runway and spend priority, and returns the winning model plus ordered fallbacks.
 
+### Dispatching Parallel Workers
+
+`select` has four features for dispatchers that start several agents at once:
+
+- **Reservations.** `--reserve` (or `--dispatch <id>`, which implies it) records a small hold on every quota window the picked model draws on. Later `select` calls add uncovered holds to those windows' usage before gating and ranking, so parallel workers do not all land on the same nearly full window. The response lists active holds under `held`. A hold ends when the window's reported usage grows enough to cover it, when it expires (`selection.reservationTtlSeconds`, default 2 h), or when you release it.
+- **Effort.** Each pick carries an `effort`: the target from `--difficulty` and the effort policy (`efficient`, `balanced` (default), or `quality`), snapped to what the model accepts. `null` means the model takes no effort setting. Pass `--effort <level>` for a fixed target.
+- **Launch refusals.** When an agent CLI refuses a model (unknown id, or not on the account), record it with `reject`. `select` then excludes that model with cause `rejected` for 24 hours (change this with `--for`).
+- **Model discovery.** `select` reads the model lists that Codex, Claude Code, and grok cache on disk. A benchmarked model that its CLI does not list is excluded with cause `not_offered`, and its listed efforts are used when `benchmarks.json` gives none. When a CLI has not written its cache, nothing is excluded for that provider. Pass `--no-discovery` to skip the check.
+
+```sh
+# Pick a model for task-42 and hold quota for it
+model-runway select --capability coding --difficulty high --dispatch task-42 --json
+
+# The worker failed to launch: record the refusal if its output contains one
+model-runway reject --provider codex --model gpt-6.2-sol --from-output worker.log
+
+# The worker finished
+model-runway release --dispatch task-42
+
+model-runway reservations   # active holds
+model-runway rejections     # active refusals
+```
+
+The hold size, in percentage points per window, depends on the model's cost tier and effort:
+
+| Cost tier  | low | medium | high | xhigh |
+| ---------- | --- | ------ | ---- | ----- |
+| `economy`  | 0.5 | 1      | 1.25 | 1.5   |
+| `standard` | 1   | 1.5    | 1.75 | 2     |
+| `premium`  | 1.5 | 2      | 2.5  | 3     |
+| `xpremium` | 2   | 2.5    | 3    | 3.5   |
+
+A model with no cost tier holds the `xpremium` row. `max` effort uses the `xhigh` column, and a model that takes no effort uses `medium`. Override individual cells with `selection.reservationBuffers`.
+
 ### Keychain Access (macOS)
 
 `model-runway` skips macOS Keychain prompts by default. To grant access once:
@@ -100,6 +134,20 @@ Choose **Always Allow** on the macOS prompt so later non-interactive reads reuse
 }
 ```
 
+Optional fields for dispatch:
+
+| Field                   | Where       | Meaning                                                                                                                                        |
+| ----------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pricing`               | model       | `{ "inputPerM": 3, "outputPerM": 15 }`, USD per million tokens. Sets the blended price `(3 × input + output) / 4` and, from it, the cost tier. |
+| `costTier`              | model       | `economy`, `standard`, `premium`, or `xpremium`. Takes precedence over `pricing`.                                                              |
+| `efforts`               | model       | Efforts the agent accepts for the model, such as `["low", "medium", "high"]`. Takes precedence over discovered efforts.                        |
+| `costBands`             | `selection` | Blended-price cut points for the cost tiers. Default `[1, 5, 12]`.                                                                             |
+| `effortPolicy`          | `selection` | `efficient`, `balanced`, or `quality`. Default `balanced`.                                                                                     |
+| `reservationTtlSeconds` | `selection` | The longest a hold lasts. Default `7200`.                                                                                                      |
+| `reservationBuffers`    | `selection` | Overrides for the hold table, such as `{ "premium": { "high": 4 } }`.                                                                          |
+
+When no candidate has an `averageTaskCost`, `select` compares blended prices instead. It never compares a task cost with a price.
+
 ### TUI Preferences (`config.json`)
 
 Optional display settings live at `~/.config/model-runway/config.json`:
@@ -134,6 +182,7 @@ See [docs/PROVIDERS.md](docs/PROVIDERS.md) for examples and the full manifest sc
 | `MODEL_RUNWAY_OPENCODE_GO_PI_AUTH` | Set `1` to read Pi's `opencode-go` entry ahead of OpenCode's local store |
 | `MODEL_RUNWAY_SNAPSHOT`            | Cache-format JSON snapshot file for offline testing                      |
 | `MODEL_RUNWAY_CODEX_BINARY`        | Override path to the `codex` binary                                      |
+| `MODEL_RUNWAY_DISCOVERY`           | Set `0` to stop `select` from reading agent CLIs' cached model lists     |
 
 ## Development
 
@@ -146,6 +195,8 @@ pnpm run lint
 ## Credits
 
 Originally derived from [`quota-axi`](https://github.com/kunchenguid/quota-axi) by **Kun Chen**, who created the initial local provider quota reader, window-semantics interpretation, pace and runway calculations, and cache architecture.
+
+The dispatch features (reservations, effort policy, cost tiers, launch-refusal detection, and agent model discovery) adapt ideas and code from [OrcaCompass](https://github.com/manomilano/orca-compass) by **Vittorio Emanuel Deian** (Apache-2.0); see [NOTICE](NOTICE).
 
 `model-runway` adds the `select` model-selection pipeline, personal `benchmarks.json` capability discovery, the live `--tui` dashboard, `pi` credential integration, data-driven JSON provider manifests, and a standalone CLI without AXI/TOON dependencies for coding agents and `bmad-herdr` workflows.
 

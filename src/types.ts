@@ -1,3 +1,7 @@
+import type { CostBands, CostTier, ModelPricing } from "./cost-tier.js";
+import type { Effort, EffortPolicy } from "./effort.js";
+import type { BufferRow, HeldWindow, Reservation } from "./reservations.js";
+
 export type BuiltinProviderId =
   | "claude"
   | "codex"
@@ -565,6 +569,14 @@ export type BenchmarkSelectionConfig = {
    * Defaults to `0`, so a free cheapest model pools only free models.
    */
   costAbsoluteTolerance?: number;
+  /** Blended-price cut points for the four cost tiers; default `[1, 5, 12]`. */
+  costBands?: CostBands;
+  /** How difficulty maps to reasoning effort; default `balanced`. */
+  effortPolicy?: EffortPolicy;
+  /** How long a `select --reserve` hold lasts at most; default 7200. */
+  reservationTtlSeconds?: number;
+  /** Per-cell overrides of the reservation buffer table, in percentage points. */
+  reservationBuffers?: Partial<Record<CostTier, Partial<BufferRow>>>;
 };
 
 export type BenchmarkModelEntry = {
@@ -575,6 +587,12 @@ export type BenchmarkModelEntry = {
   windowIds?: string[];
   scores: Record<string, number>;
   averageTaskCost?: number;
+  /** Maker list price; banded into `costTier` by `selection.costBands`. */
+  pricing?: ModelPricing;
+  /** Explicit cost tier; wins over `pricing`. */
+  costTier?: CostTier;
+  /** Efforts the agent accepts for this model; wins over discovered ones. */
+  efforts?: Effort[];
 };
 
 export type BenchmarksConfig = {
@@ -599,6 +617,16 @@ export type CapabilityModelRecord = {
   capability: string;
   score: number;
   averageTaskCost?: number;
+  /** From `costTier`, else `pricing` banded by `selection.costBands`. */
+  costTier?: CostTier;
+  /** `(3 × inputPerM + outputPerM) / 4`, USD per million tokens. */
+  blendedPrice?: number;
+  /**
+   * `select` only: the target effort snapped to what this model accepts;
+   * `null` when it accepts none. Absent when its efforts are unknown, in
+   * which case the target is passed through as `targetEffort`.
+   */
+  effort?: Effort | null;
   band: QuotaBand;
   /** The effective availability scope used as evidence for this row. */
   quotaScopes: string[];
@@ -646,7 +674,9 @@ export type SelectExcludedCause =
   | "stale"
   | "exhausted"
   | "below_runway"
-  | "below_reserve";
+  | "below_reserve"
+  | "rejected"
+  | "not_offered";
 
 export type SelectExcludedCandidate = {
   provider: ProviderId;
@@ -665,6 +695,11 @@ export type SelectQuery = {
   allowDowngrade: boolean;
   allowStale: boolean;
   seed?: number;
+  effortPolicy: EffortPolicy;
+  /** Effort the difficulty asks for (or `--effort`), before per-model snapping. */
+  targetEffort: Effort;
+  /** False when `--no-discovery` turned off the CLI model-list check. */
+  discovery: boolean;
 };
 
 export type SelectResponse = {
@@ -682,6 +717,10 @@ export type SelectResponse = {
    * cause. Present when `selected` is `null` or `--full` is requested.
    */
   excluded?: SelectExcludedCandidate[];
+  /** Points earlier `--reserve` calls still hold, already applied to the windows. */
+  held?: HeldWindow[];
+  /** The hold this call recorded (`--reserve` with a selection). */
+  reservation?: Reservation;
   /** Full provider diagnostics, present only when `--full` is requested. */
   providers?: ProviderQuota[];
 };

@@ -4,6 +4,9 @@ import {
   parseFlags,
   parseModelsFlags,
   parseSelectFlags,
+  parseListFlags,
+  parseRejectFlags,
+  parseReleaseFlags,
   readMaxAgeEnv,
   parseThemeValue,
   type ModelsFlags,
@@ -55,6 +58,26 @@ import {
   renderSelectToon,
 } from "./render.js";
 import { selectModel } from "./select.js";
+import { accountScope } from "./capability-models.js";
+import { discoverModels } from "./discovery.js";
+import {
+  activeRejections,
+  clearRejections,
+  findRejection,
+  recordRejection,
+} from "./rejections.js";
+import {
+  listReservations,
+  mergeBuffers,
+  readReservations,
+  releaseReservations,
+  reservationPoints,
+  reservationWindows,
+  withReservations,
+  type HeldWindow,
+  type NewReservation,
+} from "./reservations.js";
+import { readFileSync } from "node:fs";
 import { formatInterval, runLiveTui, type LiveTuiIo } from "./tui-live.js";
 import {
   detectTuiColorDepth,
@@ -71,6 +94,7 @@ import type {
   ProviderOptions,
   ProviderQuota,
   QuotaResponse,
+  SelectResponse,
 } from "./types.js";
 
 export type QuotaContext = {
@@ -529,27 +553,258 @@ export async function selectCommand(
     quota = await fetchCapabilityQuota(flags, targetProviders);
   }
 
-  const response = selectModel(quota, benchmarks, {
-    capability: flags.capability,
-    difficulty: flags.difficulty,
-    allowDowngrade: flags.allowDowngrade,
-    allowStale: flags.allowStale,
-    ...(flags.minRunwaySeconds !== undefined
-      ? { minRunwaySeconds: flags.minRunwaySeconds }
-      : {}),
-    ...(flags.seed !== undefined ? { seed: flags.seed } : {}),
-    full: flags.full,
-    benchmarksPath,
-    // The requested benchmark scope, so models on providers that were never
-    // probed (none clears the threshold) still report `below_threshold`.
-    unprobedBenchmarkScope: requestedScope,
-  });
+  // Discovery reads each agent CLI's cached model list; tests and hosts that
+  // must not read real CLI homes turn it off with MODEL_RUNWAY_DISCOVERY=0.
+  const discovery =
+    flags.discovery && process.env[DISCOVERY_ENV]?.trim() !== "0"
+      ? discoverModels(targetProviders)
+      : undefined;
+  const rejections = activeRejections();
+  const selection = benchmarks.selection;
+  const select = (adjusted: QuotaResponse) =>
+    selectModel(adjusted, benchmarks, {
+      capability: flags.capability,
+      difficulty: flags.difficulty,
+      allowDowngrade: flags.allowDowngrade,
+      allowStale: flags.allowStale,
+      ...(flags.minRunwaySeconds !== undefined
+        ? { minRunwaySeconds: flags.minRunwaySeconds }
+        : {}),
+      ...(flags.seed !== undefined ? { seed: flags.seed } : {}),
+      full: flags.full,
+      benchmarksPath,
+      // The requested benchmark scope, so models on providers that were never
+      // probed (none clears the threshold) still report `below_threshold`.
+      unprobedBenchmarkScope: requestedScope,
+      ...(flags.effort !== undefined ? { effort: flags.effort } : {}),
+      ...(flags.effortPolicy !== undefined
+        ? { effortPolicy: flags.effortPolicy }
+        : {}),
+      rejections,
+      ...(discovery !== undefined ? { discovery } : {}),
+    });
+
+  let response: SelectResponse;
+  let held: HeldWindow[];
+  try {
+    if (flags.reserve) {
+      const outcome = withReservations(quota, (adjusted, heldNow) => {
+        const result = select(adjusted);
+        const selected = result.selected;
+        if (!selected) return { result: { result, held: heldNow } };
+        // Baselines come from the reported reading, never the adjusted one.
+        const lane = quota.providers.find(
+          (provider) =>
+            provider.provider === selected.provider &&
+            (provider.accountKey ?? "default") ===
+              (selected.accountKey ?? "default"),
+        );
+        const windowIds =
+          selected.effective?.boundedBy ??
+          (lane ? accountScope(lane)?.boundedBy : undefined) ??
+          [];
+        const effort =
+          selected.effort !== undefined
+            ? selected.effort
+            : result.query.targetEffort;
+        const reserve: NewReservation = {
+          provider: selected.provider,
+          ...(lane?.accountKey ? { accountKey: lane.accountKey } : {}),
+          model: selected.id,
+          ...(selected.costTier ? { costTier: selected.costTier } : {}),
+          effort,
+          points: reservationPoints(
+            selected.costTier,
+            effort,
+            mergeBuffers(selection.reservationBuffers),
+          ),
+          windows: lane ? reservationWindows(lane, windowIds) : [],
+          ...(flags.dispatchId !== undefined
+            ? { dispatchId: flags.dispatchId }
+            : {}),
+          ...(selection.reservationTtlSeconds !== undefined
+            ? { ttlSeconds: selection.reservationTtlSeconds }
+            : {}),
+        };
+        return { result: { result, held: heldNow }, reserve };
+      });
+      response = {
+        ...outcome.result.result,
+        ...(outcome.reservation ? { reservation: outcome.reservation } : {}),
+      };
+      held = outcome.result.held;
+    } else {
+      const read = readReservations(quota);
+      response = select(read.quota);
+      held = read.held;
+    }
+  } catch (error) {
+    throw ledgerError(error);
+  }
+  if (held.length > 0) response = { ...response, held };
 
   // Fail-closed contract: provider failures are excluded in Stage 2 and yield
   // either another healthy pick or `selected: null` + `no_eligible_model` (exit 0).
   return flags.json
     ? JSON.stringify(response, null, 2)
     : renderSelectToon(response, binPath, flags.full);
+}
+
+/** Set to `0` to skip reading agent CLIs' cached model lists in `select`. */
+export const DISCOVERY_ENV = "MODEL_RUNWAY_DISCOVERY";
+
+function ledgerError(error: unknown): unknown {
+  if (
+    error instanceof Error &&
+    (error as { code?: unknown }).code === "LOCK_UNAVAILABLE"
+  ) {
+    return new CliError(
+      "The reservation ledger is locked by another model-runway process",
+      "RUNTIME_ERROR",
+      ["Retry in a moment; a lock left by a crashed process is taken over"],
+    );
+  }
+  return error;
+}
+
+export function releaseCommand(args: string[]): string {
+  const flags = parseReleaseFlags(args);
+  let released;
+  try {
+    released = releaseReservations({
+      ...(flags.id !== undefined ? { id: flags.id } : {}),
+      ...(flags.dispatchId !== undefined
+        ? { dispatchId: flags.dispatchId }
+        : {}),
+      all: flags.all,
+    });
+  } catch (error) {
+    throw ledgerError(error);
+  }
+  if (flags.json) return JSON.stringify({ released }, null, 2);
+  return renderList(
+    "released",
+    released.map(reservationRow),
+    "no matching active reservation",
+  );
+}
+
+export function reservationsCommand(args: string[]): string {
+  const flags = parseListFlags(args, "reservations");
+  const reservations = listReservations();
+  if (flags.json) return JSON.stringify({ reservations }, null, 2);
+  return renderList(
+    "reservations",
+    reservations.map(reservationRow),
+    "no active reservations",
+  );
+}
+
+export function rejectCommand(args: string[]): string {
+  const flags = parseRejectFlags(args);
+  if (flags.clear) {
+    const cleared = clearRejections({
+      ...(flags.provider !== undefined ? { provider: flags.provider } : {}),
+      ...(flags.model !== undefined ? { model: flags.model } : {}),
+    });
+    return flags.json
+      ? JSON.stringify({ cleared }, null, 2)
+      : `cleared: ${cleared}`;
+  }
+  const model = flags.model!;
+  let message = flags.message;
+  if (flags.fromOutput !== undefined) {
+    let output: string;
+    try {
+      output = readFileSync(
+        flags.fromOutput === "-" ? 0 : flags.fromOutput,
+        "utf8",
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new CliError(
+        `Failed to read agent output ${flags.fromOutput}: ${detail}`,
+        "VALIDATION_ERROR",
+        ["Pass a readable file, or - to read stdin"],
+      );
+    }
+    message = findRejection(model, output);
+    if (message === undefined) {
+      // Not a refusal of this model: record nothing, so ordinary worker
+      // failures never hide a model.
+      return flags.json
+        ? JSON.stringify({ rejected: null }, null, 2)
+        : `rejected: none (no refusal of ${model} found in the output)`;
+    }
+  }
+  const rejection = recordRejection({
+    provider: flags.provider!,
+    model,
+    message: message ?? "rejected by the caller",
+    ...(flags.ttlSeconds !== undefined ? { ttlSeconds: flags.ttlSeconds } : {}),
+  });
+  return flags.json
+    ? JSON.stringify({ rejected: rejection }, null, 2)
+    : renderList("rejected", [rejectionRow(rejection)], "");
+}
+
+export function rejectionsCommand(args: string[]): string {
+  const flags = parseListFlags(args, "rejections");
+  const rejections = activeRejections();
+  if (flags.json) return JSON.stringify({ rejections }, null, 2);
+  return renderList(
+    "rejections",
+    rejections.map(rejectionRow),
+    "no active rejections",
+  );
+}
+
+function reservationRow(
+  reservation: ReturnType<typeof listReservations>[number],
+) {
+  return {
+    id: reservation.id,
+    dispatch: reservation.dispatchId ?? "-",
+    provider: reservation.provider,
+    account: reservation.accountKey ?? "-",
+    model: reservation.model,
+    effort: reservation.effort ?? "-",
+    points: reservation.points,
+    windows: reservation.windows.map(({ id }) => id).join(" ") || "-",
+    expiresAt: reservation.expiresAt,
+  };
+}
+
+function rejectionRow(rejection: ReturnType<typeof activeRejections>[number]) {
+  return {
+    provider: rejection.provider,
+    model: rejection.model,
+    expiresAt: rejection.expiresAt,
+    message: rejection.message,
+  };
+}
+
+function renderList(
+  title: string,
+  rows: Record<string, string | number>[],
+  empty: string,
+): string {
+  if (rows.length === 0) return `${title}: ${empty}`;
+  const keys = Object.keys(rows[0]!);
+  const widths = keys.map((key) =>
+    Math.max(key.length, ...rows.map((row) => String(row[key]).length)),
+  );
+  const line = (cells: string[]) =>
+    cells
+      .map((cell, index) =>
+        index === cells.length - 1 ? cell : cell.padEnd(widths[index]!),
+      )
+      .join("  ");
+  return [
+    `${title}:`,
+    line(keys),
+    ...rows.map((row) => line(keys.map((key) => String(row[key])))),
+  ].join("\n");
 }
 
 export async function authCommand(
