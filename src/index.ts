@@ -7,12 +7,14 @@ export {
   validateBenchmarks,
 } from "./benchmarks.js";
 export {
+  accountScope,
   benchmarkedCapabilities,
   benchmarkedProvidersFor,
   classifyQuotaBand,
   createCapabilityModelsResponse,
   resolveBenchmarkAvailability,
 } from "./capability-models.js";
+export { SNAPSHOT_ENV, fetchQuota } from "./commands.js";
 export {
   compareModelsByRunway,
   createModelsResponse,
@@ -57,13 +59,23 @@ export {
 } from "./rejections.js";
 export {
   DEFAULT_RESERVATION_BUFFERS,
+  DEFAULT_RESERVATION_TTL_SECONDS,
   applyReservations,
   listReservations,
+  mergeBuffers,
+  readReservations,
   releaseReservations,
   reservationPoints,
+  reservationWindows,
+  reservationsFile,
   withReservations,
+  type BufferEffort,
+  type BufferRow,
+  type BufferTable,
   type HeldWindow,
+  type NewReservation,
   type Reservation,
+  type ReservationWindow,
 } from "./reservations.js";
 export {
   getLoadedManifests,
