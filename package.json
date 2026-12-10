@@ -34,7 +34,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && chmod +x dist/bin/model-runway.js",
     "test": "pnpm run build && vitest run",
     "test:watch": "vitest",
     "dev": "tsx bin/model-runway.ts",
