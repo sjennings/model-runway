@@ -14,8 +14,7 @@ Any `.json` file you drop into `~/.config/model-runway/providers/` is automatica
 - `model-runway` and `model-runway --provider <id>`
 - `model-runway auth --provider <id>`
 - `model-runway --tui`
-- `model-runway models` (if the manifest defines `models`)
-- `model-runway select` and `benchmarks.json` (your custom `id` is automatically accepted in `benchmarks.json`)
+- `model-runway models` and `model-runway select` (if the manifest defines `capabilities`)
 
 If a user manifest uses the same `id` as a bundled provider, it replaces the bundled definition. Setting `"enabled": false` disables a bundled provider without deleting anything.
 
@@ -77,13 +76,9 @@ Create `~/.config/model-runway/providers/acme.json`:
   "semantics": {
     "mode": "all_models"
   },
-  "models": [
-    {
-      "id": "acme-coder-1",
-      "label": "Acme Coder 1",
-      "intelligence": "high"
-    }
-  ]
+  "capabilities": {
+    "labs": ["acme"]
+  }
 }
 ```
 
@@ -109,17 +104,13 @@ For providers that have an API key or `pi` login but no read-only quota endpoint
     { "type": "env", "var": "CEREBRAS_API_KEY" },
     { "type": "pi", "providerId": "cerebras" }
   ],
-  "models": [
-    {
-      "id": "qwen-3-coder-480b",
-      "label": "Qwen 3 Coder 480B",
-      "intelligence": "high"
-    }
-  ]
+  "capabilities": {
+    "labs": ["alibaba"]
+  }
 }
 ```
 
-`auth-only` providers make zero network requests, report `fresh` with `authStatus: "usable"` when a credential is present (or `auth_required` when missing), and can be referenced directly in `benchmarks.json`.
+`auth-only` providers make zero network requests, report `fresh` with `authStatus: "usable"` when a credential is present (or `auth_required` when missing), and participate in `models` and `select` via their `capabilities` mapping.
 
 ### 3. Per-Model / Dynamic Window List (`response.windowList`)
 
@@ -182,20 +173,20 @@ Create `~/.config/model-runway/providers/mimo.json`:
 
 ### Top-Level Fields
 
-| Field           | Required    | Type                                      | Description                                                                                             |
-| --------------- | ----------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `schemaVersion` | Yes         | `1`                                       | Manifest schema version. Must be `1`.                                                                   |
-| `id`            | Yes         | `string`                                  | Provider slug matching `/^[a-z0-9][a-z0-9-]{0,31}$/`.                                                   |
-| `label`         | Yes         | `string`                                  | Human-readable display name.                                                                            |
-| `adapter`       | Yes         | `"http-json" \| "auth-only" \| "builtin"` | Execution engine for the provider.                                                                      |
-| `order`         | No          | `number`                                  | Sort order in output (bundled providers use `10`–`110`; user default `1000`).                           |
-| `enabled`       | No          | `boolean`                                 | Default `true`. Set `false` to hide/disable a provider.                                                 |
-| `tui`           | No          | `{ dark?, light? }`                       | Optional TUI accent colors (`{ rgb: [r,g,b], ansi16: "96", bold: true }`).                              |
-| `auth`          | Conditional | `AuthSource[]`                            | Required for `http-json` and `auth-only`. Tried in order; `401`/`403` falls through to the next source. |
-| `request`       | Conditional | `HttpRequest`                             | Required for `http-json`.                                                                               |
-| `response`      | Conditional | `HttpResponse`                            | Required for `http-json`.                                                                               |
-| `semantics`     | No          | `Semantics`                               | How reported windows combine into effective headroom and runway.                                        |
-| `models`        | No          | `ModelEntry[]`                            | Optional catalog entries surfaced by `model-runway models`.                                             |
+| Field           | Required    | Type                                      | Description                                                                                                     |
+| --------------- | ----------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `schemaVersion` | Yes         | `1`                                       | Manifest schema version. Must be `1`.                                                                           |
+| `id`            | Yes         | `string`                                  | Provider slug matching `/^[a-z0-9][a-z0-9-]{0,31}$/`.                                                           |
+| `label`         | Yes         | `string`                                  | Human-readable display name.                                                                                    |
+| `adapter`       | Yes         | `"http-json" \| "auth-only" \| "builtin"` | Execution engine for the provider.                                                                              |
+| `order`         | No          | `number`                                  | Sort order in output (bundled providers use `10`–`110`; user default `1000`).                                   |
+| `enabled`       | No          | `boolean`                                 | Default `true`. Set `false` to hide/disable a provider.                                                         |
+| `tui`           | No          | `{ dark?, light? }`                       | Optional TUI accent colors (`{ rgb: [r,g,b], ansi16: "96", bold: true }`).                                      |
+| `auth`          | Conditional | `AuthSource[]`                            | Required for `http-json` and `auth-only`. Tried in order; `401`/`403` falls through to the next source.         |
+| `request`       | Conditional | `HttpRequest`                             | Required for `http-json`.                                                                                       |
+| `response`      | Conditional | `HttpResponse`                            | Required for `http-json`.                                                                                       |
+| `semantics`     | No          | `Semantics`                               | How reported windows combine into effective headroom and runway.                                                |
+| `capabilities`  | No          | `CapabilitiesMapping`                     | Maps `capabilities.md` labs/slugs to this provider (`labs`, `slugs`, `idFormat`, `defaultScope`, `modelRules`). |
 
 ### `auth[]` Sources
 
