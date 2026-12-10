@@ -1,4 +1,4 @@
-import type { DifficultyTier } from "./types.js";
+import type { CapabilityTier } from "./types.js";
 
 /**
  * Reasoning effort, lowest to highest. Providers spell and support these
@@ -22,19 +22,20 @@ export type EffortPolicy = (typeof EFFORT_POLICIES)[number];
 export const DEFAULT_EFFORT_POLICY: EffortPolicy = "balanced";
 
 /**
- * Target effort per difficulty. A starting heuristic, not a measured optimum:
- * `balanced` gives each difficulty its own effort, `efficient` saves effort
- * on medium and high work, and `quality` spends more on high work. Nothing
- * maps to `max`; that takes an explicit `--effort max`.
+ * Target effort per capability tier. A starting heuristic when neither an
+ * explicit `--effort` nor a per-model recommendation from `capabilities.md`
+ * applies: `balanced` scales up on `A` and `S` work, `efficient` caps at
+ * `medium`, and `quality` pushes `S` work to `xhigh`. Nothing maps to `max`;
+ * that takes an explicit `--effort max` (or a `capabilities.md` recommendation).
  *
  * Adapted from OrcaCompass (Apache-2.0), `src/routing/effort.ts`.
  */
-export const DIFFICULTY_EFFORT: Readonly<
-  Record<EffortPolicy, Readonly<Record<DifficultyTier, Effort>>>
+export const TIER_EFFORT: Readonly<
+  Record<EffortPolicy, Readonly<Record<CapabilityTier, Effort>>>
 > = {
-  efficient: { low: "low", medium: "low", high: "medium" },
-  balanced: { low: "low", medium: "medium", high: "high" },
-  quality: { low: "low", medium: "medium", high: "xhigh" },
+  efficient: { C: "low", B: "low", A: "medium", S: "medium" },
+  balanced: { C: "low", B: "low", A: "medium", S: "high" },
+  quality: { C: "low", B: "medium", A: "high", S: "xhigh" },
 };
 
 const rank = (effort: Effort): number => EFFORT_LADDER.indexOf(effort);
@@ -90,8 +91,8 @@ export function snapEffort(
 }
 
 export function targetEffortFor(
-  difficulty: DifficultyTier,
+  tier: CapabilityTier,
   policy: EffortPolicy,
 ): Effort {
-  return DIFFICULTY_EFFORT[policy][difficulty];
+  return TIER_EFFORT[policy][tier];
 }

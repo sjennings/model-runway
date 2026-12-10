@@ -22,8 +22,8 @@ export function renderTopHelp(): string {
 commands:
   quota (default)   Report local quota windows, pace, and runway
   auth              Inspect local auth sources without printing secrets
-  models            Join model catalog or personal capability benchmarks with quota
-  select            Pick a ready model by capability, difficulty, runway, and cost
+  models            Join capabilities.md ratings with live provider quota
+  select            Pick a ready model by capability, tier, runway, and cost
   release           End a select --reserve hold: <id>, --dispatch <id>, or --all
   reservations      List active select --reserve holds
   reject            Record that an agent refused a model (--provider, --model,
@@ -44,12 +44,12 @@ flags:
   --allow-claude-inference
   --no-credential-refresh
   --profile-only
-  --intelligence <high|medium|low>
-  --capability <dim>
-  --difficulty <low|medium|high>
-  --min-score <n>
-  --benchmarks <file>   Benchmarks JSON path (env: MODEL_RUNWAY_BENCHMARKS)
-  --sort <runway|score>
+  --capability <axis>       Capability axis (e.g. software_eng, architecture, global)
+  --tier, --min-tier <S|A|B|C>
+                            Minimum capability tier (S highest .. C lowest)
+  --capabilities <file|url> Override capabilities.md path or URL
+                            (env: MODEL_RUNWAY_CAPABILITIES)
+  --sort <tier|score|runway>
   --allow-downgrade
   --allow-stale
   --min-runway <dur>
@@ -72,9 +72,9 @@ examples:
   model-runway --json --max-age 90s
   model-runway --provider claude,codex,agy,zai,kimi
   model-runway auth
-  model-runway models --capability coding --difficulty medium --sort score
-  model-runway select --capability coding --difficulty medium --json
-  model-runway select --capability coding --difficulty high --dispatch task-42 --json
+  model-runway models --capability software_eng --tier A --sort tier
+  model-runway select --capability software_eng --tier A --json
+  model-runway select --capability architecture --tier S --dispatch task-42 --json
   model-runway release --dispatch task-42
 `;
 }
@@ -223,12 +223,11 @@ const VALUE_TAKING_FLAGS = new Set([
   "--refresh",
   "--max-age",
   "--theme",
-  "--intelligence",
   "--sort",
   "--capability",
-  "--difficulty",
-  "--min-score",
-  "--benchmarks",
+  "--tier",
+  "--min-tier",
+  "--capabilities",
   "--min-runway",
   "--seed",
   "--effort",

@@ -9,19 +9,21 @@ import {
   parseReleaseFlags,
   readMaxAgeEnv,
   parseThemeValue,
-  type ModelsFlags,
   type QuotaFlags,
 } from "./args.js";
 import {
-  loadBenchmarks,
-  resolveBenchmarksPath,
-  resolveDifficultyThreshold,
-} from "./benchmarks.js";
+  availableCapabilityAxes,
+  capabilityProvidersFor,
+  loadCapabilities,
+  normalizeCapabilityAxis,
+  resolveProviderCapabilityModels,
+  type ResolvedCapabilityModel,
+} from "./capabilities.js";
 import {
-  benchmarkedCapabilities,
-  benchmarkedProvidersFor,
+  accountScope,
   createCapabilityModelsResponse,
 } from "./capability-models.js";
+import { loadModelRunwayConfig, type ModelRunwayConfig } from "./config.js";
 import {
   fetchLockPathFor,
   isSnapshotFile,
@@ -33,7 +35,6 @@ import {
 import { takeFetchTurn } from "./lib/fetch-lock.js";
 import { withInputTrace } from "./lib/input-trace.js";
 import { withQuotaSemantics } from "./interpretation.js";
-import { createModelsResponse, modelCatalogProviderIds } from "./models.js";
 import { providerPresence } from "./lib/source-attempts.js";
 import {
   readTuiAccountLabels,
@@ -49,16 +50,18 @@ import {
 import { failedProvider } from "./providers/common.js";
 import { PROVIDERS } from "./providers/index.js";
 import {
+  getActiveProviderManifests,
+  type ProviderManifest,
+} from "./providers/manifest.js";
+import {
   quotaJsonReport,
   redactedResponse,
   renderAuthToon,
   renderCapabilityModelsToon,
-  renderModelsToon,
   renderQuotaToon,
   renderSelectToon,
 } from "./render.js";
 import { selectModel } from "./select.js";
-import { accountScope } from "./capability-models.js";
 import { discoverModels } from "./discovery.js";
 import {
   activeRejections,
@@ -89,7 +92,7 @@ import {
 import { scrollHint } from "./tui-viewport.js";
 import type {
   AuthProviderReport,
-  BenchmarksConfig,
+  CapabilitiesCatalog,
   ProviderId,
   ProviderOptions,
   ProviderQuota,
@@ -349,66 +352,75 @@ async function loadQuota(
   return response;
 }
 
-export async function modelsCommand(
-  args: string[],
-  context: QuotaContext | undefined,
-): Promise<string> {
-  const binPath = context?.binPath ?? "model-runway";
-  const flags = parseModelsFlags(args);
-  if (flags.capability !== undefined) {
-    return capabilityModelsCommand(flags, flags.capability, binPath);
-  }
-  const options: ProviderOptions = {
-    allowKeychainPrompt: flags.allowKeychainPrompt,
-    refreshCredentials: !flags.noCredentialRefresh,
-  };
-  const quota = await fetchQuota(flags.providers, options, readMaxAge(flags));
-  const response = createModelsResponse(quota, {
-    ...(flags.intelligence ? { intelligence: flags.intelligence } : {}),
-    ...(flags.sort === "runway" ? { sort: flags.sort } : {}),
-  });
-
-  const catalogProviders = modelCatalogProviderIds();
-  const modelProviders = quota.providers.filter((provider) =>
-    catalogProviders.includes(provider.provider),
-  );
-  if (modelProviders.every(isFailed)) process.exitCode = 1;
-  return flags.json
-    ? JSON.stringify(response, null, 2)
-    : renderModelsToon(response, binPath, flags.full);
-}
-
 /**
- * Load `benchmarks.json` for a capability command (`models --capability` and
- * `select`), failing when no benchmarked model scores `capability`.
+ * Load `capabilities.md`, user config, and manifest-resolved models for a
+ * capability command (`models` and `select`), failing loudly when no mapped
+ * model is rated on `capability`.
  */
-function loadCapabilityBenchmarks(
-  benchmarksFlag: string | undefined,
-  capability: string,
-): {
-  benchmarks: BenchmarksConfig;
-  benchmarksPath: string;
-  allBenchmarkedProviders: ProviderId[];
-} {
-  const benchmarksPath = resolveBenchmarksPath(benchmarksFlag);
-  const benchmarks = loadBenchmarks(benchmarksPath);
-  const allBenchmarkedProviders = benchmarkedProvidersFor(
-    benchmarks,
-    capability,
+async function loadCapabilityContext(
+  capabilitiesFlag: string | undefined,
+  rawCapability: string,
+): Promise<{
+  config: ModelRunwayConfig;
+  catalog: CapabilitiesCatalog;
+  manifests: readonly ProviderManifest[];
+  resolvedModels: ResolvedCapabilityModel[];
+  capability: string;
+  allCapabilityProviders: ProviderId[];
+}> {
+  const config = loadModelRunwayConfig();
+  const catalog = await loadCapabilities({
+    ...(capabilitiesFlag !== undefined ? { source: capabilitiesFlag } : {}),
+    ...(config.capabilities.source !== undefined
+      ? { configSource: config.capabilities.source }
+      : {}),
+    ...(config.capabilities.ttlSeconds !== undefined
+      ? { ttlSeconds: config.capabilities.ttlSeconds }
+      : {}),
+  });
+  const capability = normalizeCapabilityAxis(rawCapability);
+  const manifests = getActiveProviderManifests();
+  const resolvedModels = resolveProviderCapabilityModels(
+    catalog,
+    manifests,
+    config.capabilities,
   );
-  if (allBenchmarkedProviders.length === 0) {
-    const available = benchmarkedCapabilities(benchmarks);
+  const allCapabilityProviders = capabilityProvidersFor(
+    resolvedModels,
+    capability,
+    manifests,
+  );
+  if (allCapabilityProviders.length === 0) {
+    const available = availableCapabilityAxes(catalog);
+    const uncalibrated =
+      catalog.uncalibratedAxes?.includes(capability) ?? false;
+    const hints: string[] = [];
+    if (uncalibrated) {
+      hints.push(
+        `"${capability}" is listed as currently uncalibrated in capabilities.md`,
+      );
+    }
+    if (available.length > 0) {
+      hints.push(`Available capabilities: ${available.join(", ")}`);
+    } else {
+      hints.push(
+        `Check provider lab mappings in provider manifests or config.json`,
+      );
+    }
     throw new CliError(
-      `Unknown capability "${capability}" in ${benchmarksPath}`,
+      `Unknown or unmapped capability "${rawCapability}" in ${catalog.source}`,
       "VALIDATION_ERROR",
-      [
-        available.length > 0
-          ? `Available capabilities: ${available.join(", ")}`
-          : `Add model entries with scores for "${capability}" in ${benchmarksPath}`,
-      ],
+      hints,
     );
   }
-  return { benchmarks, benchmarksPath, allBenchmarkedProviders };
+  return {
+    config,
+    catalog,
+    manifests,
+    resolvedModels,
+    capability,
+    allCapabilityProviders,
+  };
 }
 
 /** The requested providers that appear in `allowed`, in requested order. */
@@ -420,17 +432,17 @@ function intersectProviders(
   return requested.filter((provider) => allowedSet.has(provider));
 }
 
-/** The error for an explicit `--provider` with no benchmark entry for `capability`. */
-function unbenchmarkedProviderError(
+/** The error for an explicit `--provider` with no mapped model for `capability`. */
+function unmappedProviderError(
   capability: string,
   requested: readonly ProviderId[],
-  allBenchmarkedProviders: readonly ProviderId[],
+  allCapabilityProviders: readonly ProviderId[],
 ): CliError {
   return new CliError(
-    `No benchmarked models for capability "${capability}" match --provider ${requested.join(",")}`,
+    `No mapped models for capability "${capability}" match --provider ${requested.join(",")}`,
     "VALIDATION_ERROR",
     [
-      `Benchmarked providers for "${capability}": ${allBenchmarkedProviders.join(", ")}`,
+      `Mapped providers for "${capability}": ${allCapabilityProviders.join(", ")}`,
     ],
   );
 }
@@ -447,47 +459,51 @@ function fetchCapabilityQuota(
   return fetchQuota(targetProviders, options, readMaxAge(flags));
 }
 
-async function capabilityModelsCommand(
-  flags: ModelsFlags,
-  capability: string,
-  binPath: string,
+export async function modelsCommand(
+  args: string[],
+  context: QuotaContext | undefined,
 ): Promise<string> {
-  const { benchmarks, benchmarksPath, allBenchmarkedProviders } =
-    loadCapabilityBenchmarks(flags.benchmarks, capability);
-  if (flags.difficulty !== undefined) {
-    resolveDifficultyThreshold(
-      benchmarks.thresholds,
-      capability,
-      flags.difficulty,
-      benchmarksPath,
-    );
-  }
+  const binPath = context?.binPath ?? "model-runway";
+  const flags = parseModelsFlags(args);
+  const {
+    config,
+    catalog,
+    manifests,
+    resolvedModels,
+    capability,
+    allCapabilityProviders,
+  } = await loadCapabilityContext(
+    flags.capabilities,
+    flags.capability ?? "global",
+  );
 
   let targetProviders: ProviderId[];
   if (flags.namedProviders) {
     targetProviders = intersectProviders(
       flags.providers,
-      allBenchmarkedProviders,
+      allCapabilityProviders,
     );
     if (targetProviders.length === 0) {
-      throw unbenchmarkedProviderError(
+      throw unmappedProviderError(
         capability,
         flags.providers,
-        allBenchmarkedProviders,
+        allCapabilityProviders,
       );
     }
   } else {
-    targetProviders = allBenchmarkedProviders;
+    targetProviders = allCapabilityProviders;
   }
 
   const quota = await fetchCapabilityQuota(flags, targetProviders);
-  const response = createCapabilityModelsResponse(quota, benchmarks, {
+  const response = createCapabilityModelsResponse(quota, catalog, {
     capability,
-    ...(flags.difficulty !== undefined ? { difficulty: flags.difficulty } : {}),
-    ...(flags.minScore !== undefined ? { minScore: flags.minScore } : {}),
+    ...(flags.minTier !== undefined ? { minTier: flags.minTier } : {}),
     ...(flags.sort !== undefined ? { sort: flags.sort } : {}),
     full: flags.full,
-    benchmarksPath,
+    selection: config.selection,
+    manifests,
+    capabilitiesConfig: config.capabilities,
+    resolvedModels,
   });
 
   if (quota.providers.every(isFailed)) process.exitCode = 1;
@@ -502,52 +518,53 @@ export async function selectCommand(
 ): Promise<string> {
   const binPath = context?.binPath ?? "model-runway";
   const flags = parseSelectFlags(args);
-  const { benchmarks, benchmarksPath, allBenchmarkedProviders } =
-    loadCapabilityBenchmarks(flags.benchmarks, flags.capability);
-
-  const threshold = resolveDifficultyThreshold(
-    benchmarks.thresholds,
-    flags.capability,
-    flags.difficulty,
-    benchmarksPath,
-  );
+  const {
+    config,
+    catalog,
+    manifests,
+    resolvedModels,
+    capability,
+    allCapabilityProviders,
+  } = await loadCapabilityContext(flags.capabilities, flags.capability);
 
   const eligibleProviders = flags.allowDowngrade
-    ? allBenchmarkedProviders
-    : benchmarkedProvidersFor(benchmarks, flags.capability, threshold);
+    ? allCapabilityProviders
+    : capabilityProvidersFor(
+        resolvedModels,
+        capability,
+        manifests,
+        flags.minTier,
+      );
 
   let targetProviders: ProviderId[];
   if (flags.namedProviders) {
     targetProviders = intersectProviders(flags.providers, eligibleProviders);
     if (targetProviders.length === 0) {
       if (
-        intersectProviders(flags.providers, allBenchmarkedProviders).length ===
-        0
+        intersectProviders(flags.providers, allCapabilityProviders).length === 0
       ) {
-        throw unbenchmarkedProviderError(
-          flags.capability,
+        throw unmappedProviderError(
+          capability,
           flags.providers,
-          allBenchmarkedProviders,
+          allCapabilityProviders,
         );
       }
-      // Benchmarked for the capability but below the difficulty threshold:
-      // leave targetProviders empty so the zero-eligible short-circuit below
-      // returns `no_eligible_model` (exit 0) without probing any provider.
+      // Mapped for the capability but below the required tier: leave
+      // targetProviders empty so the zero-eligible short-circuit returns
+      // `no_eligible_model` (exit 0) without probing any provider.
     }
   } else {
     targetProviders = eligibleProviders;
   }
 
   const requestedScope = flags.namedProviders
-    ? allBenchmarkedProviders.filter((provider) =>
+    ? allCapabilityProviders.filter((provider) =>
         flags.providers.includes(provider),
       )
-    : allBenchmarkedProviders;
+    : allCapabilityProviders;
 
   let quota: QuotaResponse;
   if (targetProviders.length === 0) {
-    // Zero qualifying providers (including a below-threshold explicit
-    // --provider): fail closed cleanly without probing any provider.
     quota = { generatedAt: nowIso(), schemaVersion: 5, providers: [] };
   } else {
     quota = await fetchCapabilityQuota(flags, targetProviders);
@@ -560,11 +577,11 @@ export async function selectCommand(
       ? discoverModels(targetProviders)
       : undefined;
   const rejections = activeRejections();
-  const selection = benchmarks.selection;
+  const selection = config.selection;
   const select = (adjusted: QuotaResponse) =>
-    selectModel(adjusted, benchmarks, {
-      capability: flags.capability,
-      difficulty: flags.difficulty,
+    selectModel(adjusted, catalog, {
+      capability,
+      minTier: flags.minTier,
       allowDowngrade: flags.allowDowngrade,
       allowStale: flags.allowStale,
       ...(flags.minRunwaySeconds !== undefined
@@ -572,10 +589,13 @@ export async function selectCommand(
         : {}),
       ...(flags.seed !== undefined ? { seed: flags.seed } : {}),
       full: flags.full,
-      benchmarksPath,
-      // The requested benchmark scope, so models on providers that were never
-      // probed (none clears the threshold) still report `below_threshold`.
-      unprobedBenchmarkScope: requestedScope,
+      selection,
+      manifests,
+      capabilitiesConfig: config.capabilities,
+      resolvedModels,
+      // The requested scope, so models on providers that were never probed
+      // (none clears `minTier`) still report `below_tier`.
+      unprobedScope: requestedScope,
       ...(flags.effort !== undefined ? { effort: flags.effort } : {}),
       ...(flags.effortPolicy !== undefined
         ? { effortPolicy: flags.effortPolicy }

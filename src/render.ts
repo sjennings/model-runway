@@ -1,4 +1,5 @@
 import { quotaHelpLines } from "./advice.js";
+import { formatTier } from "./capabilities.js";
 import { accountColumns } from "./providers/accounts.js";
 import { collapseHome } from "./lib/fs.js";
 import { isUsageFetchFailure } from "./providers/usage-fetch-failure.js";
@@ -80,7 +81,6 @@ import type {
   CapabilityModelRecord,
   CapabilityModelsResponse,
   EffectiveAvailability,
-  ModelsResponse,
   ProviderId,
   ProviderQuota,
   QuotaResponse,
@@ -636,75 +636,14 @@ export function renderAuthToon(
   ].join("\n");
 }
 
-export function renderModelsToon(
-  response: ModelsResponse,
-  binPath: string,
-  full: boolean,
-): string {
-  const models = response.models.map((model) => ({
-    provider: model.provider,
-    ...accountColumns(model),
-    id: model.id,
-    label: model.label,
-    intelligence: model.intelligence,
-    quotaScopes: model.quotaScopes.join(" + ") || "unknown",
-    status: model.state.status,
-    stale: model.state.stale,
-    effectivePercentRemaining:
-      model.effective?.effectivePercentRemaining ?? ("unknown" as const),
-    runway: model.effective?.runway?.status ?? "unknown",
-    usableRunwaySeconds:
-      model.effective?.runway?.usableRunwaySeconds ?? ("unknown" as const),
-  }));
-  const blocks = [
-    encode({
-      bin: collapseHome(binPath),
-      description:
-        "Join curated provider-native model intelligence buckets with local quota evidence",
-      generatedAt: response.generatedAt,
-      catalogVersion: response.catalog.version,
-    }),
-    encode({ models }),
-  ];
-  if (response.sort) blocks.push(encode({ sort: response.sort }));
-  if (response.unmatchedWindowIds?.length) {
-    blocks.push(encode({ unmatchedWindowIds: response.unmatchedWindowIds }));
-  }
-  if (full) {
-    const evidence = response.models.map((model) => ({
-      provider: model.provider,
-      ...accountColumns(model),
-      id: model.id,
-      boundedBy: model.effective?.boundedBy.join(" + ") ?? "unknown",
-      limitingWindowIds:
-        model.effective?.limitingWindowIds?.join(" + ") ?? "unknown",
-      projectedExhaustedAt:
-        model.effective?.runway?.projectedExhaustedAt ?? "unknown",
-      authStatus: model.state.authStatus ?? "unknown",
-      reason: model.state.reason ?? "none",
-      remedyCommand: model.state.remedyCommand ?? "none",
-    }));
-    blocks.push(encode({ evidence }));
-  }
-  blocks.push(
-    renderHelp([
-      response.schemaVersion === 2
-        ? "Default model order is deterministic and non-preferential (provider, accountKey, then id)"
-        : "Default model order is deterministic and non-preferential (provider, then id)",
-      "Run `model-runway models --sort runway` for the documented opt-in runway comparator",
-      "Run `model-runway models --json` for catalog provenance and full quota evidence",
-    ]),
-  );
-  return blocks.join("\n");
-}
-
 /**
- * One TOON row for a benchmarked model, shared by `models --capability`
- * (with the `capability` column) and `select` (without it).
+ * One TOON row for a capability-rated model, shared by `models` (with the
+ * `capability` column) and `select` (without it).
  */
 function capabilityModelRow(
   model: CapabilityModelRecord,
   hasCost: boolean,
+  hasPrice: boolean,
   withCapability: boolean,
 ) {
   return {
@@ -713,7 +652,16 @@ function capabilityModelRow(
     id: model.id,
     label: model.label,
     ...(withCapability ? { capability: model.capability } : {}),
-    score: model.score,
+    tier: formatTier(model.tier, model.provisional),
+    score: model.score ?? model.overallScore,
+    ...(hasPrice
+      ? {
+          price:
+            model.blendedPrice !== undefined
+              ? `$${model.blendedPrice}`
+              : UNKNOWN,
+        }
+      : {}),
     ...(hasCost ? { averageTaskCost: model.averageTaskCost ?? UNKNOWN } : {}),
     band: model.band,
     quotaScopes: model.quotaScopes.join(ID_SEPARATOR) || UNKNOWN,
@@ -776,27 +724,30 @@ export function renderCapabilityModelsToon(
   const hasCost = response.models.some(
     (model) => model.averageTaskCost !== undefined,
   );
+  const hasPrice = response.models.some(
+    (model) => model.blendedPrice !== undefined,
+  );
   const models = response.models.map((model) =>
-    capabilityModelRow(model, hasCost, true),
+    capabilityModelRow(model, hasCost, hasPrice, true),
   );
   const blocks = [
     encode({
       bin: collapseHome(binPath),
       description:
-        "Join personal capability benchmarks with local provider quota evidence",
+        "Join capabilities.md model ratings with local provider quota evidence",
       generatedAt: response.generatedAt,
+      capabilitiesTaxonomy: response.capabilities.taxonomy,
+      capabilitiesUpdated: response.capabilities.updated,
+      ...(response.capabilities.stale ? { capabilitiesStale: true } : {}),
       capability: response.capability,
-      ...(response.difficulty ? { difficulty: response.difficulty } : {}),
-      ...(response.threshold !== undefined
-        ? { threshold: response.threshold }
-        : {}),
-      ...(response.minScore !== undefined
-        ? { minScore: response.minScore }
-        : {}),
+      ...(response.minTier ? { minTier: response.minTier } : {}),
     }),
     encode({ models }),
   ];
   if (response.sort) blocks.push(encode({ sort: response.sort }));
+  if (response.unmatchedWindowIds?.length) {
+    blocks.push(encode({ unmatchedWindowIds: response.unmatchedWindowIds }));
+  }
   if (full) {
     const evidence = capabilityEvidenceRows(
       response.models,
@@ -810,7 +761,7 @@ export function renderCapabilityModelsToon(
       response.schemaVersion === 2
         ? "Default model order is deterministic and non-preferential (provider, accountKey, then id)"
         : "Default model order is deterministic and non-preferential (provider, then id)",
-      `Run \`model-runway models --capability ${response.capability} --sort score\` or \`--sort runway\` for explicit ordering`,
+      `Run \`model-runway models --capability ${response.capability} --sort tier\`, \`--sort score\`, or \`--sort runway\` for explicit ordering`,
       `Run \`model-runway models --capability ${response.capability} --json\` for structured capability and quota evidence`,
     ]),
   );
@@ -828,10 +779,11 @@ export function renderSelectToon(
     ...response.fallbacks,
   ];
   const hasCost = allRows.some((model) => model.averageTaskCost !== undefined);
+  const hasPrice = allRows.some((model) => model.blendedPrice !== undefined);
   const hasCostTier = allRows.some((model) => model.costTier !== undefined);
   const hasEffort = allRows.some((model) => model.effort !== undefined);
   const selectRow = (model: CapabilityModelRecord) => ({
-    ...capabilityModelRow(model, hasCost, false),
+    ...capabilityModelRow(model, hasCost, hasPrice, false),
     ...(hasCostTier ? { costTier: model.costTier ?? UNKNOWN } : {}),
     // A model whose efforts are unknown is launched at the target effort.
     ...(hasEffort
@@ -848,11 +800,13 @@ export function renderSelectToon(
     encode({
       bin: collapseHome(binPath),
       description:
-        "Select a ready benchmarked model by capability, difficulty, quota headroom, and cost",
+        "Select a ready model by capability, tier, quota headroom, and cost",
       generatedAt: response.generatedAt,
+      capabilitiesTaxonomy: response.capabilities.taxonomy,
+      capabilitiesUpdated: response.capabilities.updated,
+      ...(response.capabilities.stale ? { capabilitiesStale: true } : {}),
       capability: response.query.capability,
-      difficulty: response.query.difficulty,
-      threshold: response.query.threshold,
+      minTier: response.query.minTier,
       reason: response.reason,
       band: response.band ?? NONE,
       targetEffort: response.query.targetEffort,
@@ -948,13 +902,13 @@ export function renderSelectToon(
     renderHelp([
       ...(response.selected === null
         ? [
-            `No eligible model cleared ${response.query.capability}/${response.query.difficulty} (threshold ${response.query.threshold}); see \`excluded\` for each candidate's cause`,
+            `No eligible model cleared ${response.query.capability} tier ${response.query.minTier}; see \`excluded\` for each candidate's cause`,
             ...selectRemedyHints(response),
           ]
         : [
-            `Run \`model-runway select --capability ${response.query.capability} --difficulty ${response.query.difficulty} --seed <n>\` for reproducible draws`,
+            `Run \`model-runway select --capability ${response.query.capability} --tier ${response.query.minTier} --seed <n>\` for reproducible draws`,
           ]),
-      `Run \`model-runway select --capability ${response.query.capability} --difficulty ${response.query.difficulty} --json\` for structured selection output`,
+      `Run \`model-runway select --capability ${response.query.capability} --tier ${response.query.minTier} --json\` for structured selection output`,
     ]),
   );
   return blocks.join("\n");
@@ -980,15 +934,15 @@ function selectRemedyHints(response: SelectResponse): string[] {
   }
   if (causes.has("not_offered")) {
     hints.push(
-      "A not_offered model is missing from its agent CLI's cached model list; check the id in benchmarks.json, or pass --no-discovery",
+      "A not_offered model is missing from its agent CLI's cached model list; add a model override in config.json, or pass --no-discovery",
     );
   }
   if (causes.has("stale") && !response.query.allowStale) {
     hints.push("Pass --allow-stale to admit lanes with stale quota");
   }
-  if (causes.has("below_threshold") && !response.query.allowDowngrade) {
+  if (causes.has("below_tier") && !response.query.allowDowngrade) {
     hints.push(
-      "Pass --allow-downgrade to accept the best healthy model below the threshold",
+      `Pass --allow-downgrade to accept the best healthy model below tier ${response.query.minTier}`,
     );
   }
   if (causes.has("below_runway")) {

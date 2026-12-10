@@ -47,14 +47,24 @@ export function costTierForPrice(price: number, bands: CostBands): CostTier {
 }
 
 /**
- * The model's cost tier: an explicit `costTier` wins, then its price banded
- * by `costBands`; `undefined` when it has neither.
+ * The model's cost tier: an explicit `costTier` wins, then its blended price
+ * (direct from `capabilities.md` or computed from `pricing`) banded by
+ * `costBands`; `undefined` when it has neither.
  */
 export function resolveCostTier(
-  entry: { costTier?: CostTier; pricing?: ModelPricing },
+  entry: {
+    costTier?: CostTier;
+    blendedPrice?: number;
+    pricing?: ModelPricing;
+  },
   bands: CostBands,
 ): { costTier?: CostTier; blendedPrice?: number } {
-  const price = entry.pricing ? blendedPrice(entry.pricing) : undefined;
+  const price =
+    entry.blendedPrice !== undefined
+      ? entry.blendedPrice
+      : entry.pricing
+        ? blendedPrice(entry.pricing)
+        : undefined;
   const costTier =
     entry.costTier ??
     (price !== undefined ? costTierForPrice(price, bands) : undefined);

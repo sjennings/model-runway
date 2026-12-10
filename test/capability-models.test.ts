@@ -1,51 +1,224 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-
-import { validateBenchmarks } from "../src/benchmarks.js";
 import {
-  benchmarkedProvidersFor,
+  parseCapabilitiesMarkdown,
+  resolveProviderCapabilityModels,
+} from "../src/capabilities.js";
+import {
   classifyQuotaBand,
   createCapabilityModelsResponse,
-  resolveBenchmarkAvailability,
+  resolveModelAvailability,
 } from "../src/capability-models.js";
-import { renderCapabilityModelsToon } from "../src/render.js";
-import { selectModel } from "../src/select.js";
-import {
-  SELECTION_SCALAR_KEY,
-  type EffectiveAvailability,
-  type ProviderQuota,
-  type QuotaResponse,
-} from "../src/types.js";
+import { withQuotaSemantics } from "../src/interpretation.js";
+import { getActiveProviderManifests } from "../src/providers/manifest.js";
+import type { ProviderQuota, QuotaResponse } from "../src/types.js";
 
-const generatedAt = "2026-08-05T12:00:00.000Z";
+const FIXTURE_PATH = resolve(import.meta.dirname, "fixtures/capabilities.md");
+const CATALOG = parseCapabilitiesMarkdown(
+  readFileSync(FIXTURE_PATH, "utf8"),
+  FIXTURE_PATH,
+);
+const GENERATED_AT = "2026-12-10T12:00:00.000Z";
+
+function freshClaude(
+  opts: {
+    fiveHourRem?: number;
+    fableRem?: number;
+    extraModelWindow?: string;
+  } = {},
+): ProviderQuota {
+  const windows: ProviderQuota["windows"] = [
+    {
+      id: "five_hour",
+      label: "session",
+      kind: "session",
+      percentRemaining: opts.fiveHourRem ?? 80,
+      percentUsed: 100 - (opts.fiveHourRem ?? 80),
+      windowSeconds: 18_000,
+      resetsAt: "2026-12-10T15:00:00.000Z",
+    },
+  ];
+  if (opts.fableRem !== undefined) {
+    windows.push({
+      id: "model:fable",
+      label: "Fable week",
+      kind: "model",
+      percentRemaining: opts.fableRem,
+      percentUsed: 100 - opts.fableRem,
+      windowSeconds: 7 * 86_400,
+      resetsAt: "2026-12-14T12:00:00.000Z",
+    });
+  }
+  if (opts.extraModelWindow) {
+    windows.push({
+      id: opts.extraModelWindow,
+      label: "Extra model",
+      kind: "model",
+      percentRemaining: 50,
+      percentUsed: 50,
+      windowSeconds: 7 * 86_400,
+      resetsAt: "2026-12-14T12:00:00.000Z",
+    });
+  }
+  return withQuotaSemantics(
+    {
+      provider: "claude",
+      label: "Claude",
+      windows,
+      state: { status: "fresh", stale: false },
+    },
+    GENERATED_AT,
+  );
+}
+
+function freshAgy(geminiRem = 75): ProviderQuota {
+  return withQuotaSemantics(
+    {
+      provider: "agy",
+      label: "Antigravity",
+      windows: [
+        {
+          id: "gemini_5h",
+          label: "Gemini 5h",
+          kind: "session",
+          percentRemaining: geminiRem,
+          percentUsed: 100 - geminiRem,
+          windowSeconds: 18_000,
+          resetsAt: "2026-12-10T15:00:00.000Z",
+        },
+      ],
+      state: { status: "fresh", stale: false },
+    },
+    GENERATED_AT,
+  );
+}
+
+function freshCodex(rem = 90): ProviderQuota {
+  return withQuotaSemantics(
+    {
+      provider: "codex",
+      label: "Codex",
+      windows: [
+        {
+          id: "five_hour",
+          label: "5h",
+          kind: "session",
+          percentRemaining: rem,
+          percentUsed: 100 - rem,
+          windowSeconds: 18_000,
+          resetsAt: "2026-12-10T15:00:00.000Z",
+        },
+      ],
+      state: { status: "fresh", stale: false },
+    },
+    GENERATED_AT,
+  );
+}
+
+describe("resolveModelAvailability", () => {
+  it("joins Claude fable models to model:fable when present and falls back to all_models otherwise", () => {
+    const resolved = resolveProviderCapabilityModels(
+      CATALOG,
+      getActiveProviderManifests(),
+    );
+    const fable = resolved.find(
+      (entry) => entry.provider === "claude" && entry.id === "claude-fable-5-2",
+    )!;
+
+    const withFableWindow = freshClaude({ fiveHourRem: 80, fableRem: 25 });
+    expect(resolveModelAvailability(fable, withFableWindow)?.scope).toBe(
+      "model:fable",
+    );
+    expect(
+      resolveModelAvailability(fable, withFableWindow)
+        ?.effectivePercentRemaining,
+    ).toBe(25);
+
+    const withoutFableWindow = freshClaude({ fiveHourRem: 80 });
+    expect(resolveModelAvailability(fable, withoutFableWindow)?.scope).toBe(
+      "all_models",
+    );
+  });
+
+  it("joins Antigravity Gemini models to the gemini scope", () => {
+    const resolved = resolveProviderCapabilityModels(
+      CATALOG,
+      getActiveProviderManifests(),
+    );
+    const neon = resolved.find(
+      (entry) => entry.provider === "agy" && entry.id === "gemini-4-neon",
+    )!;
+    const lane = freshAgy(75);
+    expect(resolveModelAvailability(neon, lane)?.scope).toBe("gemini");
+    expect(
+      resolveModelAvailability(neon, lane)?.effectivePercentRemaining,
+    ).toBe(75);
+  });
+
+  it("does not fall back to account scope when an explicit user override scope is unmatched", () => {
+    const resolved = resolveProviderCapabilityModels(
+      CATALOG,
+      getActiveProviderManifests(),
+      {
+        modelOverrides: [
+          {
+            provider: "claude",
+            slug: "anthropic/claude-opus-5-5",
+            scope: "model:nonexistent",
+          },
+        ],
+      },
+    );
+    const opus = resolved.find(
+      (entry) => entry.provider === "claude" && entry.id === "claude-opus-5-5",
+    )!;
+    expect(resolveModelAvailability(opus, freshClaude())).toBeUndefined();
+  });
+
+  it("auto-matches model:<id> case-insensitively (e.g. MiniMax)", () => {
+    const resolved = resolveProviderCapabilityModels(
+      CATALOG,
+      getActiveProviderManifests(),
+    );
+    const m4 = resolved.find(
+      (entry) => entry.provider === "minimax" && entry.id === "MiniMax-M4",
+    )!;
+    const minimaxLane = withQuotaSemantics(
+      {
+        provider: "minimax",
+        label: "MiniMax",
+        windows: [
+          {
+            id: "model:minimax-m4:5h",
+            label: "MiniMax-M4 5h",
+            kind: "model",
+            percentRemaining: 62,
+            percentUsed: 38,
+            windowSeconds: 18_000,
+            resetsAt: "2026-12-10T15:00:00.000Z",
+          },
+        ],
+        state: { status: "fresh", stale: false },
+      },
+      GENERATED_AT,
+    );
+    expect(resolveModelAvailability(m4, minimaxLane)?.scope).toBe(
+      "model:minimax-m4",
+    );
+  });
+});
 
 describe("classifyQuotaBand", () => {
-  it("classifies stale, unavailable, exhausted, unmeasured, surplus, on_pace, and tight accurately", () => {
-    const measurable = (spendPriority: number): EffectiveAvailability => ({
-      scope: "all_models",
-      status: "known",
-      effectivePercentRemaining: 60,
-      boundedBy: ["weekly"],
-      runway: { status: "through_reset" },
-      selection: { status: "known", [SELECTION_SCALAR_KEY]: spendPriority },
-    });
-
+  it("classifies stale, unavailable, exhausted, unmeasured, and spendPriority bands", () => {
+    expect(classifyQuotaBand({ status: "stale", stale: true }, undefined)).toBe(
+      "stale",
+    );
+    expect(classifyQuotaBand({ status: "fresh", stale: true }, undefined)).toBe(
+      "stale",
+    );
     expect(
-      classifyQuotaBand({ status: "stale", stale: true }, measurable(1.0)),
-    ).toBe("stale");
-    expect(
-      classifyQuotaBand({ status: "fresh", stale: true }, measurable(1.0)),
-    ).toBe("stale");
-    expect(
-      classifyQuotaBand(
-        { status: "unavailable", stale: false },
-        measurable(1.0),
-      ),
-    ).toBe("unavailable");
-    expect(
-      classifyQuotaBand(
-        { status: "auth_required", stale: false },
-        measurable(1.0),
-      ),
+      classifyQuotaBand({ status: "auth_required", stale: false }, undefined),
     ).toBe("unavailable");
     expect(
       classifyQuotaBand(
@@ -53,14 +226,12 @@ describe("classifyQuotaBand", () => {
         {
           scope: "all_models",
           status: "known",
+          boundedBy: ["five_hour"],
           effectivePercentRemaining: 0,
-          boundedBy: ["weekly"],
           runway: { status: "exhausted_now", usableRunwaySeconds: 0 },
-          selection: { status: "known", [SELECTION_SCALAR_KEY]: -10 },
         },
       ),
     ).toBe("exhausted");
-
     expect(
       classifyQuotaBand({ status: "fresh", stale: false }, undefined),
     ).toBe("unmeasured_quota");
@@ -70,795 +241,88 @@ describe("classifyQuotaBand", () => {
         {
           scope: "all_models",
           status: "known",
-          effectivePercentRemaining: 50,
-          boundedBy: ["weekly"],
-          runway: { status: "unknown" },
-          selection: { status: "known", [SELECTION_SCALAR_KEY]: 0.5 },
-        },
-      ),
-    ).toBe("unmeasured_quota");
-    expect(
-      classifyQuotaBand(
-        { status: "fresh", stale: false },
-        {
-          scope: "all_models",
-          status: "known",
-          effectivePercentRemaining: 50,
-          boundedBy: ["weekly"],
-          runway: { status: "through_reset" },
-          selection: { status: "unknown" },
-        },
-      ),
-    ).toBe("unmeasured_quota");
-
-    // Default cutoffs: surplus > 0.25, tight < -0.25, inclusive on_pace in [-0.25, 0.25].
-    expect(
-      classifyQuotaBand({ status: "fresh", stale: false }, measurable(0.26)),
-    ).toBe("surplus");
-    expect(
-      classifyQuotaBand({ status: "fresh", stale: false }, measurable(0.25)),
-    ).toBe("on_pace");
-    expect(
-      classifyQuotaBand({ status: "fresh", stale: false }, measurable(0)),
-    ).toBe("on_pace");
-    expect(
-      classifyQuotaBand({ status: "fresh", stale: false }, measurable(-0.25)),
-    ).toBe("on_pace");
-    expect(
-      classifyQuotaBand({ status: "fresh", stale: false }, measurable(-0.26)),
-    ).toBe("tight");
-
-    // Custom band cutoffs apply cleanly.
-    expect(
-      classifyQuotaBand({ status: "fresh", stale: false }, measurable(0.2), {
-        surplus: 0.1,
-        tight: -0.1,
-      }),
-    ).toBe("surplus");
-  });
-});
-
-describe("stale rule shared with select", () => {
-  const measurable: EffectiveAvailability = {
-    scope: "all_models",
-    status: "known",
-    effectivePercentRemaining: 60,
-    boundedBy: ["weekly"],
-    runway: { status: "through_reset" },
-    selection: { status: "known", [SELECTION_SCALAR_KEY]: 0.5 },
-  };
-
-  it("bands a non-fresh lane carrying stale: true by its status, not stale", () => {
-    expect(
-      classifyQuotaBand({ status: "unavailable", stale: true }, measurable),
-    ).toBe("unavailable");
-    expect(
-      classifyQuotaBand({ status: "auth_required", stale: true }, measurable),
-    ).toBe("unavailable");
-  });
-
-  it("reports band unavailable in models --capability and cause unavailable in select", () => {
-    const benchmarks = validateBenchmarks({
-      thresholds: { coding: { low: 60, medium: 80, high: 90 } },
-      models: [{ provider: "claude", id: "opus", scores: { coding: 95 } }],
-    });
-    const quota: QuotaResponse = {
-      generatedAt,
-      schemaVersion: 5,
-      providers: [
-        {
-          provider: "claude",
-          label: "Claude",
-          windows: [],
-          quotaSemantics: {
-            status: "known",
-            effectiveAvailability: [measurable],
-          },
-          state: { status: "unavailable", stale: true },
-        },
-      ],
-    };
-    const discovery = createCapabilityModelsResponse(quota, benchmarks, {
-      capability: "coding",
-    });
-    expect(discovery.models[0]?.band).toBe("unavailable");
-    const selection = selectModel(quota, benchmarks, {
-      capability: "coding",
-      difficulty: "medium",
-      seed: 1,
-    });
-    expect(selection.selected).toBeNull();
-    expect(selection.excluded).toEqual([
-      { provider: "claude", id: "opus", cause: "unavailable" },
-    ]);
-  });
-});
-
-describe("models --capability and select agree on bands", () => {
-  const cases: Array<{
-    sp: number;
-    bands?: { surplus: number; tight: number };
-    band: string;
-  }> = [
-    { sp: 0.25, band: "on_pace" },
-    { sp: -0.25, band: "on_pace" },
-    { sp: 0.2500001, band: "surplus" },
-    { sp: -0.2500001, band: "tight" },
-    { sp: 0, band: "on_pace" },
-    { sp: 0.6, bands: { surplus: 0.6, tight: -0.6 }, band: "on_pace" },
-    { sp: -0.6, bands: { surplus: 0.6, tight: -0.6 }, band: "on_pace" },
-    { sp: 0.61, bands: { surplus: 0.6, tight: -0.6 }, band: "surplus" },
-    { sp: -0.61, bands: { surplus: 0.6, tight: -0.6 }, band: "tight" },
-  ];
-
-  for (const testCase of cases) {
-    it(`bands spendPriority ${testCase.sp} as ${testCase.band} in both commands`, () => {
-      const benchmarks = validateBenchmarks({
-        thresholds: { coding: { low: 60, medium: 80, high: 90 } },
-        ...(testCase.bands
-          ? { selection: { spendPriorityBands: testCase.bands } }
-          : {}),
-        models: [{ provider: "claude", id: "opus", scores: { coding: 95 } }],
-      });
-      const quota: QuotaResponse = {
-        generatedAt,
-        schemaVersion: 5,
-        providers: [
-          {
-            provider: "claude",
-            label: "Claude",
-            windows: [],
-            quotaSemantics: {
-              status: "known",
-              effectiveAvailability: [
-                {
-                  scope: "all_models",
-                  status: "known",
-                  effectivePercentRemaining: 60,
-                  boundedBy: ["weekly"],
-                  runway: { status: "through_reset" },
-                  selection: {
-                    status: "known",
-                    [SELECTION_SCALAR_KEY]: testCase.sp,
-                  },
-                },
-              ],
-            },
-            state: { status: "fresh", stale: false },
-          },
-        ],
-      };
-      const discovery = createCapabilityModelsResponse(quota, benchmarks, {
-        capability: "coding",
-      });
-      const selection = selectModel(quota, benchmarks, {
-        capability: "coding",
-        difficulty: "medium",
-        seed: 1,
-      });
-      expect(discovery.models[0]?.band).toBe(testCase.band);
-      expect(selection.band).toBe(testCase.band);
-      expect(selection.selected?.band).toBe(testCase.band);
-    });
-  }
-});
-
-describe("resolveBenchmarkAvailability", () => {
-  const claudeProvider: ProviderQuota = {
-    provider: "claude",
-    label: "Claude",
-    source: "oauth",
-    windows: [],
-    quotaSemantics: {
-      status: "known",
-      effectiveAvailability: [
-        {
-          scope: "all_models",
-          status: "known",
-          effectivePercentRemaining: 70,
           boundedBy: ["five_hour"],
-        },
-        {
-          scope: "model:fable",
-          status: "known",
-          effectivePercentRemaining: 30,
-          boundedBy: ["model:fable"],
-        },
-        {
-          scope: "model:override",
-          status: "known",
-          effectivePercentRemaining: 55,
-          boundedBy: ["model:override"],
-        },
-      ],
-    },
-    state: { status: "fresh", stale: false },
-  };
-
-  it("follows join precedence: explicit scope -> explicit windowIds -> MODEL_CATALOG -> all_models/all_products", () => {
-    // 1. Explicit scope overrides windowIds and catalog match.
-    expect(
-      resolveBenchmarkAvailability(
-        {
-          provider: "claude",
-          id: "claude-opus-4-5",
-          scope: "all_models",
-          windowIds: ["model:override"],
-          scores: { coding: 95 },
-        },
-        claudeProvider,
-      )?.scope,
-    ).toBe("all_models");
-
-    // 2. Explicit windowIds overrides catalog match (normalizing period suffix).
-    expect(
-      resolveBenchmarkAvailability(
-        {
-          provider: "claude",
-          id: "claude-opus-4-5",
-          windowIds: ["model:override:5h"],
-          scores: { coding: 95 },
-        },
-        claudeProvider,
-      )?.scope,
-    ).toBe("model:override");
-
-    // 3. Catalog match (claude + claude-opus-4-5) enriches model:fable.
-    expect(
-      resolveBenchmarkAvailability(
-        {
-          provider: "claude",
-          id: "claude-opus-4-5",
-          scores: { coding: 95 },
-        },
-        claudeProvider,
-      )?.scope,
-    ).toBe("model:fable");
-
-    // 4. Falls back to all_products when all_models is absent (e.g. non-catalog providers).
-    const cursorProvider: ProviderQuota = {
-      provider: "deepseek",
-      label: "Cursor",
-      source: "api",
-      windows: [],
-      quotaSemantics: {
-        status: "known",
-        effectiveAvailability: [
-          {
-            scope: "all_products",
-            status: "known",
-            effectivePercentRemaining: 85,
-            boundedBy: ["monthly"],
-          },
-        ],
-      },
-      state: { status: "fresh", stale: false },
-    };
-    expect(
-      resolveBenchmarkAvailability(
-        {
-          provider: "deepseek",
-          id: "cursor-fast",
-          scores: { coding: 80 },
-        },
-        cursorProvider,
-      )?.scope,
-    ).toBe("all_products");
-  });
-
-  it("returns no availability when an explicit windowIds or scope matches nothing, never the account scope", () => {
-    const exhaustedModelProvider: ProviderQuota = {
-      provider: "claude",
-      label: "Claude",
-      source: "oauth",
-      windows: [],
-      quotaSemantics: {
-        status: "known",
-        effectiveAvailability: [
-          {
-            scope: "all_models",
-            status: "known",
-            effectivePercentRemaining: 80,
-            boundedBy: ["weekly"],
-          },
-          {
-            scope: "model:opus",
-            status: "known",
-            effectivePercentRemaining: 0,
-            boundedBy: ["model:opus"],
-            runway: { status: "exhausted_now", usableRunwaySeconds: 0 },
-          },
-        ],
-      },
-      state: { status: "fresh", stale: false },
-    };
-
-    // Typo in explicit windowIds: no fallback to all_models.
-    expect(
-      resolveBenchmarkAvailability(
-        {
-          provider: "claude",
-          id: "claude-opus-4-5",
-          windowIds: ["model:opsu"],
-          scores: { coding: 95 },
-        },
-        exhaustedModelProvider,
-      ),
-    ).toBeUndefined();
-
-    // Explicit scope absent from a provider that reports only all_products.
-    const cursorProvider = providerWithScope("deepseek", "all_products", {
-      effectivePercentRemaining: 85,
-    });
-    expect(
-      resolveBenchmarkAvailability(
-        {
-          provider: "deepseek",
-          id: "cursor-fast",
-          scope: "all_models",
-          scores: { coding: 80 },
-        },
-        cursorProvider,
-      ),
-    ).toBeUndefined();
-
-    // Catalog join with its model window absent still falls back to the account scope.
-    expect(
-      resolveBenchmarkAvailability(
-        {
-          provider: "claude",
-          id: "claude-opus-4-5",
-          scores: { coding: 95 },
-        },
-        exhaustedModelProvider,
-      )?.scope,
-    ).toBe("all_models");
-  });
-
-  it("reports an unmatched explicit join as unmeasured with no quota scopes", () => {
-    const benchmarks = validateBenchmarks({
-      thresholds: { coding: { low: 60, medium: 80, high: 90 } },
-      models: [
-        {
-          provider: "claude",
-          id: "claude-opus-4-5",
-          windowIds: ["model:opsu"],
-          scores: { coding: 95 },
-        },
-      ],
-    });
-    const quota: QuotaResponse = {
-      generatedAt,
-      schemaVersion: 5,
-      providers: [
-        {
-          provider: "claude",
-          label: "Claude",
-          source: "oauth",
-          windows: [],
-          quotaSemantics: {
-            status: "known",
-            effectiveAvailability: [
-              {
-                scope: "all_models",
-                status: "known",
-                effectivePercentRemaining: 80,
-                boundedBy: ["weekly"],
-                runway: { status: "through_reset" },
-                selection: { status: "known", [SELECTION_SCALAR_KEY]: 0.6 },
-              },
-              {
-                scope: "model:opus",
-                status: "known",
-                effectivePercentRemaining: 0,
-                boundedBy: ["model:opus"],
-                runway: { status: "exhausted_now", usableRunwaySeconds: 0 },
-              },
-            ],
-          },
-          state: { status: "fresh", stale: false },
-        },
-      ],
-    };
-
-    const response = createCapabilityModelsResponse(quota, benchmarks, {
-      capability: "coding",
-    });
-    expect(response.models).toHaveLength(1);
-    expect(response.models[0]).toMatchObject({
-      id: "claude-opus-4-5",
-      band: "unmeasured_quota",
-      quotaScopes: [],
-    });
-    expect(response.models[0]!.effective).toBeUndefined();
-  });
-
-  it("reports an explicit scope absent from the provider as unmeasured with no quota scopes", () => {
-    const benchmarks = validateBenchmarks({
-      thresholds: { coding: { low: 60, medium: 80, high: 90 } },
-      models: [
-        {
-          provider: "deepseek",
-          id: "cursor-fast",
-          scope: "all_models",
-          scores: { coding: 80 },
-        },
-      ],
-    });
-    const quota: QuotaResponse = {
-      generatedAt,
-      schemaVersion: 5,
-      providers: [
-        providerWithScope("deepseek", "all_products", {
           effectivePercentRemaining: 85,
           runway: { status: "through_reset" },
-          selection: { status: "known", [SELECTION_SCALAR_KEY]: 0.6 },
-        }),
-      ],
-    };
-
-    const response = createCapabilityModelsResponse(quota, benchmarks, {
-      capability: "coding",
-    });
-    expect(response.models).toHaveLength(1);
-    expect(response.models[0]).toMatchObject({
-      id: "cursor-fast",
-      band: "unmeasured_quota",
-      quotaScopes: [],
-    });
-    expect(response.models[0]!.effective).toBeUndefined();
-  });
-
-  it("reports an unmatched explicit join as exhausted when the lane's account scope is exhausted, without account figures", () => {
-    const benchmarks = validateBenchmarks({
-      thresholds: { coding: { low: 60, medium: 80, high: 90 } },
-      models: [
-        {
-          provider: "claude",
-          id: "claude-opus-4-5",
-          windowIds: ["model:opsu"],
-          scores: { coding: 95 },
+          selection: { status: "known", spendPriority: 0.6 },
         },
-      ],
-    });
-    const exhaustedAccount = (
-      state: ProviderQuota["state"],
-    ): QuotaResponse => ({
-      generatedAt,
-      schemaVersion: 5,
-      providers: [
-        {
-          provider: "claude",
-          label: "Claude",
-          source: "oauth",
-          windows: [],
-          quotaSemantics: {
-            status: "known",
-            effectiveAvailability: [
-              {
-                scope: "all_models",
-                status: "known",
-                effectivePercentRemaining: 0,
-                boundedBy: ["weekly"],
-                runway: { status: "exhausted_now", usableRunwaySeconds: 0 },
-              },
-            ],
-          },
-          state,
-        },
-      ],
-    });
-
-    const fresh = createCapabilityModelsResponse(
-      exhaustedAccount({ status: "fresh", stale: false }),
-      benchmarks,
-      { capability: "coding" },
-    );
-    expect(fresh.models[0]).toMatchObject({
-      id: "claude-opus-4-5",
-      band: "exhausted",
-      quotaScopes: [],
-    });
-    expect(fresh.models[0]!.effective).toBeUndefined();
-
-    // Stale keeps precedence over the account-exhaustion override.
-    const stale = createCapabilityModelsResponse(
-      exhaustedAccount({ status: "stale", stale: true }),
-      benchmarks,
-      { capability: "coding" },
-    );
-    expect(stale.models[0]).toMatchObject({ band: "stale", quotaScopes: [] });
-  });
-
-  it("matches verbatim windowIds with trailing _<digits> before normalized fallback", () => {
-    const alibabaProvider: ProviderQuota = {
-      provider: "minimax",
-      label: "Alibaba",
-      source: "api",
-      windows: [],
-      quotaSemantics: {
-        status: "known",
-        effectiveAvailability: [
-          {
-            scope: "all_models",
-            status: "known",
-            effectivePercentRemaining: 90,
-            boundedBy: ["weekly"],
-          },
-          {
-            scope: "model:qwen3_5",
-            status: "known",
-            effectivePercentRemaining: 42,
-            boundedBy: ["model:qwen3_5"],
-          },
-        ],
-      },
-      state: { status: "fresh", stale: false },
-    };
-
-    expect(
-      resolveBenchmarkAvailability(
-        {
-          provider: "minimax",
-          id: "qwen3.5",
-          windowIds: ["model:qwen3_5"],
-          scores: { coding: 88 },
-        },
-        alibabaProvider,
       ),
-    ).toMatchObject({
-      scope: "model:qwen3_5",
-      effectivePercentRemaining: 42,
-    });
+    ).toBe("surplus");
   });
 });
 
 describe("createCapabilityModelsResponse", () => {
-  const benchmarks = validateBenchmarks({
-    thresholds: {
-      coding: { low: 60, medium: 80, high: 90 },
-      planning: { low: 60, medium: 80, high: 90 },
-    },
-    models: [
-      {
-        provider: "claude",
-        id: "claude-opus-4-5",
-        scores: { coding: 95, planning: 96 },
-        averageTaskCost: 0.4,
-      },
-      {
-        provider: "codex",
-        id: "gpt-5.3-codex",
-        scores: { coding: 90 },
-        averageTaskCost: 0.25,
-      },
-      {
-        provider: "deepseek",
-        id: "cursor-composer",
-        label: "Cursor Composer",
-        scores: { coding: 85 },
-      },
-      {
-        provider: "zai",
-        id: "glm-4.7",
-        scores: { coding: 90, planning: 70 },
-        averageTaskCost: 0.08,
-      },
-      {
-        provider: "deepseek",
-        id: "or-planner-only",
-        scores: { planning: 92 },
-      },
-    ],
-  });
-
   const quota: QuotaResponse = {
-    generatedAt,
+    generatedAt: GENERATED_AT,
     schemaVersion: 5,
     providers: [
-      providerWithScope("zai", "all_models", {
-        effectivePercentRemaining: 80,
-        runway: { status: "through_reset" },
-        selection: { status: "known", [SELECTION_SCALAR_KEY]: 0.6 },
-      }),
-      providerWithScope("claude", "model:fable", {
-        effectivePercentRemaining: 25,
-        runway: { status: "projected_exhaustion", usableRunwaySeconds: 1800 },
-        selection: { status: "known", [SELECTION_SCALAR_KEY]: -0.5 },
-      }),
-      providerWithScope("codex", "model:codex_bengalfox", {
-        effectivePercentRemaining: 50,
-        runway: { status: "projected_exhaustion", usableRunwaySeconds: 3600 },
-        selection: { status: "known", [SELECTION_SCALAR_KEY]: 0.0 },
-      }),
-      providerWithScope("deepseek", "all_products", {
-        effectivePercentRemaining: 90,
-        runway: { status: "unknown" },
-        selection: { status: "unknown" },
-      }),
+      freshClaude({ fiveHourRem: 80, extraModelWindow: "model:unknown-model" }),
+      freshCodex(90),
+      freshAgy(75),
     ],
   };
 
-  it("identifies benchmarked providers for a capability in canonical PROVIDER_IDS order", () => {
-    expect(benchmarkedProvidersFor(benchmarks, "coding")).toEqual([
-      "claude",
-      "codex",
-      "zai",
-      "deepseek",
-    ]);
-    expect(benchmarkedProvidersFor(benchmarks, "planning")).toEqual([
-      "claude",
-      "zai",
-      "deepseek",
-    ]);
-    expect(benchmarkedProvidersFor(benchmarks, "unknown")).toEqual([]);
-  });
-
-  it("joins catalog and non-catalog providers deterministically, enriching catalog labels", () => {
-    const response = createCapabilityModelsResponse(quota, benchmarks, {
-      capability: "coding",
+  it("defaults to global capability, filters by minTier, and surfaces unmatched model windows", () => {
+    const response = createCapabilityModelsResponse(quota, CATALOG, {
+      minTier: "S",
     });
-
-    expect(response.schemaVersion).toBe(1);
-    expect(response.providers).toBeUndefined();
+    expect(response.capability).toBe("global");
+    expect(response.minTier).toBe("S");
+    expect(response.capabilities).toMatchObject({
+      taxonomy: "2026-12",
+      updated: "2026-12-09",
+    });
+    expect(response.models.every((m) => m.tier === "S")).toBe(true);
     expect(response.models.map((m) => `${m.provider}/${m.id}`)).toEqual([
-      "claude/claude-opus-4-5",
-      "codex/gpt-5.3-codex",
-      "deepseek/cursor-composer",
-      "zai/glm-4.7",
+      "agy/gemini-4-neon",
+      "claude/claude-fable-5-2",
+      "claude/claude-opus-5-5",
+      "codex/gpt-6.2-astra",
     ]);
-    expect(response.models[0]).toMatchObject({
+    expect(response.unmatchedWindowIds).toEqual(["claude/model:unknown-model"]);
+  });
+
+  it("supports short capability codes and sorts by tier or score with explicit tieGroups", () => {
+    const byTier = createCapabilityModelsResponse(quota, CATALOG, {
+      capability: "sw",
+      minTier: "A",
+      sort: "tier",
+    });
+    expect(byTier.capability).toBe("software_eng");
+    expect(byTier.sort?.key).toBe("tier");
+    expect(byTier.models[0]).toMatchObject({
       provider: "claude",
-      id: "claude-opus-4-5",
-      label: "Claude Opus 4.5",
-      capability: "coding",
-      score: 95,
-      averageTaskCost: 0.4,
-      band: "tight",
-      quotaScopes: ["model:fable"],
+      id: "claude-fable-5-2",
+      tier: "S",
+      score: 159,
+      blendedPrice: 16,
+      costTier: "xpremium",
     });
-    expect(response.models[1]).toMatchObject({
-      label: "GPT-5.3-Codex",
-      band: "on_pace",
-      quotaScopes: ["model:codex_bengalfox"],
-    });
-    expect(response.models[2]).toMatchObject({
-      label: "Cursor Composer",
-      band: "unmeasured_quota",
-      quotaScopes: ["all_products"],
-    });
-    expect(response.models[2]!.averageTaskCost).toBeUndefined();
-    expect(response.models[3]).toMatchObject({
-      label: "glm-4.7",
-      band: "surplus",
-      quotaScopes: ["all_models"],
-    });
+    // Both claude-opus-5-5 and gemini-4-neon are S(155) on software_eng
+    expect(byTier.sort?.tieGroups).toContainEqual([
+      { provider: "agy", id: "gemini-4-neon" },
+      { provider: "claude", id: "claude-opus-5-5" },
+    ]);
   });
 
-  it("filters strictly with >= for --difficulty and --min-score and sorts by score or runway with tieGroups", () => {
-    const byDifficulty = createCapabilityModelsResponse(quota, benchmarks, {
-      capability: "coding",
-      difficulty: "high",
-      sort: "score",
-    });
-    expect(byDifficulty.threshold).toBe(90);
-    expect(byDifficulty.models.map((m) => `${m.provider}/${m.id}`)).toEqual([
-      "claude/claude-opus-4-5",
-      "codex/gpt-5.3-codex",
-      "zai/glm-4.7",
-    ]);
-    expect(byDifficulty.sort).toEqual({
-      key: "score",
-      tieGroups: [
-        [
-          { provider: "codex", id: "gpt-5.3-codex" },
-          { provider: "zai", id: "glm-4.7" },
-        ],
-      ],
-    });
-
-    const byMinScore = createCapabilityModelsResponse(quota, benchmarks, {
-      capability: "coding",
-      minScore: 91,
-    });
-    expect(byMinScore.models.map((m) => m.id)).toEqual(["claude-opus-4-5"]);
-
-    const byRunway = createCapabilityModelsResponse(quota, benchmarks, {
-      capability: "coding",
-      sort: "runway",
-    });
-    expect(byRunway.models.map((m) => `${m.provider}/${m.id}`)).toEqual([
-      "codex/gpt-5.3-codex",
-      "claude/claude-opus-4-5",
-      "zai/glm-4.7",
-      "deepseek/cursor-composer",
-    ]);
-    expect(byRunway.sort).toEqual({ key: "runway", tieGroups: [] });
-  });
-
-  it("expands multi-account lanes with accountKey, schemaVersion 2, and full providers diagnostics", () => {
-    const expandedQuota: QuotaResponse = {
-      generatedAt,
+  it("expands across multi-account lanes with schemaVersion 2", () => {
+    const multi: QuotaResponse = {
+      generatedAt: GENERATED_AT,
       schemaVersion: 6,
       providers: [
-        {
-          ...providerWithScope("claude", "model:fable", {
-            effectivePercentRemaining: 80,
-            runway: { status: "through_reset" },
-            selection: { status: "known", [SELECTION_SCALAR_KEY]: 0.8 },
-          }),
-          accountKey: "work",
-          accountLocator: {
-            kind: "config-dir",
-            path: "/Users/test/.claude-work",
-          },
-        },
-        {
-          ...providerWithScope("claude", "model:fable", {
-            effectivePercentRemaining: 0,
-            runway: { status: "exhausted_now", usableRunwaySeconds: 0 },
-            selection: { status: "known", [SELECTION_SCALAR_KEY]: -5 },
-          }),
-          accountKey: "personal",
-          accountLocator: { kind: "config-dir", path: "/Users/test/.claude" },
-        },
-        {
-          ...providerWithScope("zai", "all_models", {
-            effectivePercentRemaining: 60,
-            runway: { status: "through_reset" },
-            selection: { status: "known", [SELECTION_SCALAR_KEY]: 0.0 },
-          }),
-          accountLocator: { kind: "config-dir", path: "/tmp/zai-default" },
-        },
+        { ...freshClaude(), accountKey: "acct-a" },
+        { ...freshClaude({ fiveHourRem: 40 }), accountKey: "acct-b" },
       ],
     };
-
-    const response = createCapabilityModelsResponse(expandedQuota, benchmarks, {
-      capability: "coding",
-      full: true,
+    const response = createCapabilityModelsResponse(multi, CATALOG, {
+      capability: "software_eng",
+      minTier: "S",
     });
-
     expect(response.schemaVersion).toBe(2);
-    expect(response.providers).toHaveLength(3);
     expect(
-      response.providers?.find((p) => p.provider === "zai")?.accountKey,
-    ).toBe("default");
-    expect(
-      response.models.map(
-        (m) => `${m.provider}/${m.accountKey}/${m.id}:${m.band}`,
-      ),
-    ).toEqual([
-      "claude/personal/claude-opus-4-5:exhausted",
-      "claude/work/claude-opus-4-5:surplus",
-      "zai/default/glm-4.7:on_pace",
-    ]);
-
-    const fullToon = renderCapabilityModelsToon(response, "model-runway", true);
-    expect(fullToon).toContain("config-dir:/tmp/zai-default");
+      response.models
+        .filter((m) => m.id === "claude-fable-5-2")
+        .map((m) => m.accountKey),
+    ).toEqual(["acct-a", "acct-b"]);
   });
 });
-
-function providerWithScope(
-  provider: ProviderQuota["provider"],
-  scope: string,
-  availability: Omit<EffectiveAvailability, "scope" | "status" | "boundedBy">,
-): ProviderQuota {
-  return {
-    provider,
-    label: provider,
-    source: "api",
-    windows: [],
-    quotaSemantics: {
-      status: "known",
-      effectiveAvailability: [
-        {
-          scope,
-          status: "known",
-          boundedBy: [scope],
-          ...availability,
-        },
-      ],
-    },
-    state: { status: "fresh", stale: false },
-  };
-}

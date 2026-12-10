@@ -15,5 +15,8 @@
       "ansi16": "96",
       "bold": true
     }
+  },
+  "capabilities": {
+    "labs": ["zhipuai"]
   }
 }

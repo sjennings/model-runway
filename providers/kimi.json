@@ -16,22 +16,7 @@
       "bold": true
     }
   },
-  "models": [
-    {
-      "id": "kimi-k2.5",
-      "label": "Kimi K2.5",
-      "intelligence": "high",
-      "aliases": ["kimi-k2-5"]
-    },
-    {
-      "id": "kimi-k2",
-      "label": "Kimi K2",
-      "intelligence": "medium"
-    },
-    {
-      "id": "kimi-k1.5",
-      "label": "Kimi K1.5",
-      "intelligence": "low"
-    }
-  ]
+  "capabilities": {
+    "labs": ["moonshotai"]
+  }
 }

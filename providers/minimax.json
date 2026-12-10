@@ -16,27 +16,7 @@
       "bold": true
     }
   },
-  "models": [
-    {
-      "id": "minimax-m3",
-      "label": "MiniMax M3",
-      "intelligence": "high",
-      "windowIds": ["model:minimax-m3"],
-      "aliases": ["MiniMax-M3", "MiniMax M3"]
-    },
-    {
-      "id": "minimax-m2.7",
-      "label": "MiniMax M2.7",
-      "intelligence": "high",
-      "windowIds": ["model:minimax-m2.7"],
-      "aliases": ["MiniMax-M2.7", "MiniMax M2.7"]
-    },
-    {
-      "id": "minimax-m2.7-highspeed",
-      "label": "MiniMax M2.7 Highspeed",
-      "intelligence": "medium",
-      "windowIds": ["model:minimax-m2.7-highspeed"],
-      "aliases": ["MiniMax-M2.7-highspeed"]
-    }
-  ]
+  "capabilities": {
+    "labs": ["minimax"]
+  }
 }

@@ -61,8 +61,8 @@ delete process.env.WINDSURF_API_SERVER_URL;
 // process; tests start from the default and opt in themselves.
 delete process.env.MODEL_RUNWAY_MAX_AGE;
 delete process.env.MODEL_RUNWAY_SNAPSHOT;
-// Benchmark discovery tests supply their own config path or env var.
-delete process.env.MODEL_RUNWAY_BENCHMARKS;
+// Capabilities tests supply their own source path or env var.
+delete process.env.MODEL_RUNWAY_CAPABILITIES;
 // Provider manifest tests supply their own custom directory.
 delete process.env.MODEL_RUNWAY_PROVIDERS_DIR;
 delete process.env.MODEL_RUNWAY_OPENCODE_GO_PI_AUTH;

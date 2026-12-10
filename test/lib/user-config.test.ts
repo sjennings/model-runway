@@ -8,8 +8,8 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { resolveBenchmarksPath } from "../../src/benchmarks.js";
 import {
+  configDir,
   readTuiAccountLabels,
   readTuiShowPreference,
   userConfigFilePath,
@@ -49,7 +49,7 @@ describe("userConfigFilePath", () => {
   });
 });
 
-describe("config.json and benchmarks.json share one directory", () => {
+describe("config.json lives in configDir", () => {
   const home = homedir();
   const fallback = join(home, ".config", "model-runway");
   const cases: Array<[string, string | undefined, string]> = [
@@ -62,13 +62,11 @@ describe("config.json and benchmarks.json share one directory", () => {
   ];
 
   for (const [name, value, directory] of cases) {
-    it(`resolves a ${name} XDG_CONFIG_HOME for both files`, () => {
+    it(`resolves a ${name} XDG_CONFIG_HOME`, () => {
       const environment = value === undefined ? {} : { XDG_CONFIG_HOME: value };
+      expect(configDir(environment)).toBe(directory);
       expect(userConfigFilePath(environment)).toBe(
         join(directory, "config.json"),
-      );
-      expect(resolveBenchmarksPath(undefined, environment)).toBe(
-        join(directory, "benchmarks.json"),
       );
     });
   }

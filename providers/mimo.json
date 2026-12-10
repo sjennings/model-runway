@@ -16,18 +16,7 @@
       "bold": true
     }
   },
-  "models": [
-    {
-      "id": "mimo-v2.5-pro",
-      "label": "MiMo V2.5 Pro",
-      "intelligence": "high",
-      "aliases": ["mimo 2.5 pro", "MiMo 2.5 Pro"]
-    },
-    {
-      "id": "mimo-v2.5",
-      "label": "MiMo V2.5",
-      "intelligence": "medium",
-      "aliases": ["mimo 2.5", "MiMo 2.5"]
-    }
-  ]
+  "capabilities": {
+    "labs": ["xiaomi"]
+  }
 }

@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { validateBenchmarks } from "../src/benchmarks.js";
+import { parseCapabilitiesMarkdown } from "../src/capabilities.js";
+import {
+  loadModelRunwayConfig,
+  validateSelectionConfig,
+} from "../src/config.js";
 import {
   blendedPrice,
   costTierForPrice,
@@ -115,10 +119,10 @@ describe("effort", () => {
     expect(snapEffort("medium", [])).toBeNull();
   });
 
-  it("maps difficulty through each policy", () => {
-    expect(targetEffortFor("medium", "balanced")).toBe("medium");
-    expect(targetEffortFor("medium", "efficient")).toBe("low");
-    expect(targetEffortFor("high", "quality")).toBe("xhigh");
+  it("maps tier through each policy", () => {
+    expect(targetEffortFor("A", "balanced")).toBe("medium");
+    expect(targetEffortFor("B", "efficient")).toBe("low");
+    expect(targetEffortFor("S", "quality")).toBe("xhigh");
   });
 });
 
@@ -142,78 +146,77 @@ describe("cost tiers", () => {
   });
 });
 
-describe("benchmarks.json dispatch fields", () => {
-  it("accepts pricing, costTier, efforts and the new selection settings", () => {
-    const config = validateBenchmarks({
-      thresholds: { low: 1, medium: 2, high: 3 },
-      selection: {
-        costBands: [2, 6, 15],
-        effortPolicy: "quality",
-        reservationTtlSeconds: 600,
-        reservationBuffers: { premium: { high: 4 } },
-      },
-      models: [
-        {
-          provider: "claude",
-          id: "m",
-          scores: { coding: 5 },
-          pricing: { inputPerM: 3, outputPerM: 15 },
-          costTier: "premium",
-          efforts: ["low", "extra-high"],
+describe("config.json dispatch fields", () => {
+  it("accepts selection settings and modelOverrides in config.json", () => {
+    const file = join(tempDir(), "config.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        selection: {
+          costBands: [2, 6, 15],
+          effortPolicy: "quality",
+          reservationTtlSeconds: 600,
+          reservationBuffers: { premium: { high: 4 } },
         },
-      ],
-    });
+        capabilities: {
+          modelOverrides: [
+            {
+              provider: "claude",
+              slug: "anthropic/m",
+              costTier: "premium",
+              efforts: ["low", "extra-high"],
+            },
+          ],
+        },
+      }),
+    );
+    const config = loadModelRunwayConfig(file);
     expect(config.selection.costBands).toEqual([2, 6, 15]);
     expect(config.selection.effortPolicy).toBe("quality");
-    expect(config.models[0]!.efforts).toEqual(["low", "xhigh"]);
-    expect(config.models[0]!.pricing).toEqual({ inputPerM: 3, outputPerM: 15 });
+    expect(config.capabilities.modelOverrides?.[0]!.efforts).toEqual([
+      "low",
+      "xhigh",
+    ]);
+    expect(config.capabilities.modelOverrides?.[0]!.costTier).toBe("premium");
   });
 
   it.each([
-    [{ selection: { costBands: [5, 1, 12] } }, /costBands/],
-    [{ selection: { effortPolicy: "fast" } }, /effortPolicy/],
-    [{ selection: { reservationBuffers: { cheap: {} } } }, /not a cost tier/],
+    [{ costBands: [5, 1, 12] }, /costBands/],
+    [{ effortPolicy: "fast" }, /effortPolicy/],
+    [{ reservationBuffers: { cheap: {} } }, /not a cost tier/],
     [
-      { selection: { reservationBuffers: { economy: { max: 1 } } } },
+      { reservationBuffers: { economy: { max: 1 } } },
       /low, medium, high, or xhigh/,
     ],
+  ])("rejects an invalid selection setting %#", (selection, message) => {
+    expect(() => validateSelectionConfig(selection)).toThrow(message);
+  });
+
+  it.each([
     [
       {
-        models: [
-          { provider: "claude", id: "m", scores: {}, costTier: "cheap" },
-        ],
+        capabilities: {
+          modelOverrides: [
+            { provider: "claude", slug: "anthropic/m", costTier: "cheap" },
+          ],
+        },
       },
       /costTier/,
     ],
     [
       {
-        models: [
-          { provider: "claude", id: "m", scores: {}, efforts: ["ultra"] },
-        ],
+        capabilities: {
+          modelOverrides: [
+            { provider: "claude", slug: "anthropic/m", efforts: ["ultra"] },
+          ],
+        },
       },
       /efforts\[0\]/,
     ],
-    [
-      {
-        models: [
-          {
-            provider: "claude",
-            id: "m",
-            scores: {},
-            pricing: { inputPerM: 1 },
-          },
-        ],
-      },
-      /outputPerM/,
-    ],
-  ])("rejects an invalid setting %#", (partial, message) => {
-    expect(() =>
-      validateBenchmarks({
-        thresholds: { low: 1, medium: 2, high: 3 },
-        models: [],
-        ...partial,
-      }),
-    ).toThrow(message);
+  ])("rejects an invalid capabilities override %#", (raw, message) => {
+    const file = join(tempDir(), "invalid-config.json");
+    writeFileSync(file, JSON.stringify(raw));
+    expect(() => loadModelRunwayConfig(file)).toThrow(message);
   });
 });
 
@@ -372,47 +375,50 @@ describe("discovery", () => {
 });
 
 describe("select with launch checks, effort and price", () => {
-  const benchmarks = validateBenchmarks({
-    thresholds: { coding: { low: 10, medium: 20, high: 30 } },
-    models: [
+  const catalog = parseCapabilitiesMarkdown(
+    [
+      "# Model Capabilities Routing Guide (`2026-12`, updated 2026-12-09)",
+      "",
+      "## 3. Active Model Quick Reference",
+      "",
+      "- `anthropic/cheap` | $2 | eff:high | overall:S(155) | sw:S",
+      "- `anthropic/dear` | $30 | eff:high | overall:S(155) | sw:S",
+    ].join("\n"),
+    "fixture://dispatch",
+  );
+  const capabilitiesConfig = {
+    modelOverrides: [
       {
         provider: "claude",
-        id: "cheap",
-        scores: { coding: 35 },
-        pricing: { inputPerM: 1, outputPerM: 5 },
-        efforts: ["low", "medium", "high"],
-      },
-      {
-        provider: "claude",
-        id: "dear",
-        scores: { coding: 35 },
-        pricing: { inputPerM: 15, outputPerM: 75 },
-        windowIds: ["seven_day"],
+        slug: "anthropic/cheap",
+        efforts: ["low", "medium", "high"] as ("low" | "medium" | "high")[],
       },
     ],
-  });
+  };
   const lanes = quota(claudeLane(40));
 
   it("draws on blended price when no task cost is configured", () => {
-    const response = selectModel(lanes, benchmarks, {
-      capability: "coding",
-      difficulty: "high",
+    const response = selectModel(lanes, catalog, {
+      capability: "software_eng",
+      minTier: "S",
       effortPolicy: "quality",
+      capabilitiesConfig,
       seed: 1,
     });
     // Both share the all_models scope: the cheaper one represents it.
     expect(response.selected?.id).toBe("cheap");
     expect(response.selected?.costTier).toBe("standard");
     expect(response.selected?.blendedPrice).toBe(2);
-    // quality asks xhigh for high work; the model tops out at high.
+    // quality asks xhigh for S-tier work; the model tops out at high.
     expect(response.query.targetEffort).toBe("xhigh");
     expect(response.selected?.effort).toBe("high");
   });
 
   it("excludes a rejected model and one its CLI does not offer", () => {
-    const response = selectModel(lanes, benchmarks, {
-      capability: "coding",
-      difficulty: "medium",
+    const response = selectModel(lanes, catalog, {
+      capability: "software_eng",
+      minTier: "A",
+      capabilitiesConfig,
       full: true,
       rejections: [
         {
@@ -441,10 +447,11 @@ describe("select with launch checks, effort and price", () => {
     ]);
   });
 
-  it("uses discovered efforts when the benchmark entry lists none", () => {
-    const response = selectModel(lanes, benchmarks, {
-      capability: "coding",
-      difficulty: "medium",
+  it("uses discovered efforts when no override lists efforts", () => {
+    const response = selectModel(lanes, catalog, {
+      capability: "software_eng",
+      minTier: "A",
+      capabilitiesConfig,
       seed: 3,
       rejections: [
         {

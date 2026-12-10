@@ -18,7 +18,6 @@ import {
   PROVIDERS_DIR_ENV,
   validateProviderManifest,
 } from "../../src/providers/manifest.js";
-import { validateBenchmarks } from "../../src/benchmarks.js";
 import type { QuotaResponse, SelectResponse } from "../../src/types.js";
 
 let tempDir: string | undefined;
@@ -195,13 +194,9 @@ describe("declarative http-json provider", () => {
           semantics: {
             mode: "all_models",
           },
-          models: [
-            {
-              id: "acme-coder-1",
-              label: "Acme Coder 1",
-              intelligence: "high",
-            },
-          ],
+          capabilities: {
+            labs: ["acme"],
+          },
         },
         null,
         2,
@@ -274,60 +269,49 @@ describe("declarative http-json provider", () => {
     expect(tuiOut).toContain("╭─ ● acme ");
     expect(tuiOut).toContain("80%");
 
-    // 4. Models catalog automatically picks up custom provider's models
+    // 4. Models + select automatically map custom provider's lab from capabilities.md
+    const capabilitiesPath = join(dir, "capabilities.md");
+    writeFileSync(
+      capabilitiesPath,
+      [
+        "# Model Capabilities Routing Guide (`2026-12`, updated 2026-12-09)",
+        "",
+        "## 1. Cost-vs-Capability Ladders by Task",
+        "",
+        "### Software engineering (`software_eng`)",
+        "- **Pareto ladder:** `acme/acme-coder-1` ($1.00, A 150, high)",
+        "",
+        "## 3. Active Model Quick Reference",
+        "",
+        "- `acme/acme-coder-1` | $1.00 | eff:high | overall:A(150) | sw:A",
+      ].join("\n"),
+    );
+
     const modelsOut = await captureCli([
       "models",
       "--provider",
       "acme",
+      "--capabilities",
+      capabilitiesPath,
       "--json",
     ]);
     expect(modelsOut).toContain("acme-coder-1");
 
-    // 5. Benchmarks + select accepts the custom provider ID seamlessly
-    const benchmarksPath = join(dir, "benchmarks.json");
-    writeFileSync(
-      benchmarksPath,
-      JSON.stringify({
-        thresholds: {
-          coding: { low: 50, medium: 70, high: 85 },
-        },
-        models: [
-          {
-            provider: "acme",
-            id: "acme-coder-1",
-            averageTaskCost: 1.0,
-            scores: { coding: 82 },
-          },
-        ],
-      }),
-    );
-    expect(
-      validateBenchmarks({
-        thresholds: { coding: { low: 50, medium: 70, high: 85 } },
-        models: [
-          {
-            provider: "acme",
-            id: "acme-coder-1",
-            scores: { coding: 82 },
-          },
-        ],
-      }).models[0]?.provider,
-    ).toBe("acme");
-
     const selectRaw = await captureCli([
       "select",
       "--capability",
-      "coding",
-      "--difficulty",
-      "medium",
-      "--benchmarks",
-      benchmarksPath,
+      "software_eng",
+      "--tier",
+      "A",
+      "--capabilities",
+      capabilitiesPath,
       "--json",
     ]);
     expect(selectRaw).not.toMatch(/^error /);
     const selectOut = JSON.parse(selectRaw) as SelectResponse;
     expect(selectOut.selected?.provider).toBe("acme");
     expect(selectOut.selected?.id).toBe("acme-coder-1");
+    expect(selectOut.selected?.tier).toBe("A");
   });
 
   it("falls back across auth sources on 401 and supports json-file, fraction scale, and windowList", async () => {

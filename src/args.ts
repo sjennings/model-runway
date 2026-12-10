@@ -1,3 +1,4 @@
+import { parseCapabilityTier } from "./capabilities.js";
 import {
   EFFORT_POLICIES,
   isEffortPolicy,
@@ -6,7 +7,6 @@ import {
   type EffortPolicy,
 } from "./effort.js";
 import { CliError } from "./errors.js";
-import { modelCatalogProviderIds } from "./models.js";
 import {
   isProviderId,
   parseProviders,
@@ -15,8 +15,7 @@ import {
 import { TUI_THEME_SETTINGS, type TuiThemeSetting } from "./tui.js";
 import {
   type CapabilitySortKey,
-  type DifficultyTier,
-  type IntelligenceBucket,
+  type CapabilityTier,
   type ProviderId,
 } from "./types.js";
 
@@ -77,18 +76,16 @@ export const MAX_AGE_ENV = "MODEL_RUNWAY_MAX_AGE";
 export const MAX_MAX_AGE_SECONDS = 3_600;
 
 export type ModelsFlags = QuotaFlags & {
-  intelligence?: IntelligenceBucket;
   sort?: CapabilitySortKey;
   capability?: string;
-  difficulty?: DifficultyTier;
-  minScore?: number;
-  benchmarks?: string;
+  minTier?: CapabilityTier;
+  capabilities?: string;
 };
 
 export type SelectFlags = QuotaFlags & {
   capability: string;
-  difficulty: DifficultyTier;
-  benchmarks?: string;
+  minTier: CapabilityTier;
+  capabilities?: string;
   allowDowngrade: boolean;
   allowStale: boolean;
   minRunwaySeconds?: number;
@@ -117,21 +114,20 @@ type CommonFlags = ModelsFlags & {
  */
 export function parseFlags(args: string[]): QuotaFlags {
   const flags = parseCommonFlags(args);
-  if (flags.intelligence !== undefined || flags.sort !== undefined) {
+  if (flags.sort !== undefined) {
     throw new CliError(
-      "--intelligence and --sort are only supported by the models command",
+      "--sort is only supported by the models command",
       "VALIDATION_ERROR",
       ["Run `model-runway models --help` for supported models flags"],
     );
   }
   if (
     flags.capability !== undefined ||
-    flags.difficulty !== undefined ||
-    flags.minScore !== undefined ||
-    flags.benchmarks !== undefined
+    flags.minTier !== undefined ||
+    flags.capabilities !== undefined
   ) {
     throw new CliError(
-      "--capability, --difficulty, --min-score, and --benchmarks are only supported by the models and select commands",
+      "--capability, --tier/--min-tier, and --capabilities are only supported by the models and select commands",
       "VALIDATION_ERROR",
       ["Run `model-runway models --help` or `model-runway select --help`"],
     );
@@ -169,67 +165,10 @@ function rejectQuotaOnlyFlags(flags: QuotaFlags): void {
 
 /** Parse flags accepted by the `models` evidence-join command. */
 export function parseModelsFlags(args: string[]): ModelsFlags {
-  const catalogProviders = modelCatalogProviderIds();
-  const parsed = parseCommonFlags(args, catalogProviders);
+  const parsed = parseCommonFlags(args, registeredProviderIds());
   rejectQuotaOnlyFlags(parsed);
   rejectSelectOnlyFlags(parsed);
-  const flags = stripSelectFlags(parsed);
-  if (flags.capability !== undefined) {
-    if (flags.intelligence !== undefined) {
-      throw new CliError(
-        "--intelligence cannot be combined with --capability",
-        "VALIDATION_ERROR",
-        [
-          "Use --difficulty or --min-score to filter capability-benchmarked models",
-        ],
-      );
-    }
-    if (!flags.namedProviders) {
-      return { ...flags, providers: registeredProviderIds() };
-    }
-    return flags;
-  }
-  if (flags.difficulty !== undefined) {
-    throw new CliError(
-      "--difficulty requires --capability <dim>",
-      "VALIDATION_ERROR",
-      [
-        "Run `model-runway models --capability <dim> --difficulty <low|medium|high>`",
-      ],
-    );
-  }
-  if (flags.minScore !== undefined) {
-    throw new CliError(
-      "--min-score requires --capability <dim>",
-      "VALIDATION_ERROR",
-      ["Run `model-runway models --capability <dim> --min-score <n>`"],
-    );
-  }
-  if (flags.benchmarks !== undefined) {
-    throw new CliError(
-      "--benchmarks requires --capability <dim>",
-      "VALIDATION_ERROR",
-      ["Run `model-runway models --capability <dim> --benchmarks <file>`"],
-    );
-  }
-  if (flags.sort === "score") {
-    throw new CliError(
-      "--sort score requires --capability <dim>",
-      "VALIDATION_ERROR",
-      ["Pass --capability <dim> or use --sort runway"],
-    );
-  }
-  const unsupported = flags.providers.find(
-    (provider) => !catalogProviders.includes(provider),
-  );
-  if (unsupported) {
-    throw new CliError(
-      `models does not support provider: ${unsupported}`,
-      "VALIDATION_ERROR",
-      [`Supported model providers: ${catalogProviders.join(", ")}`],
-    );
-  }
-  return flags;
+  return stripSelectFlags(parsed);
 }
 
 /** Parse flags accepted by the `select` model-selection command. */
@@ -237,37 +176,31 @@ export function parseSelectFlags(args: string[]): SelectFlags {
   const dispatch = extractSelectDispatchFlags(args);
   const flags = parseCommonFlags(dispatch.rest, registeredProviderIds());
   rejectQuotaOnlyFlags(flags);
-  if (
-    flags.intelligence !== undefined ||
-    flags.sort !== undefined ||
-    flags.minScore !== undefined
-  ) {
+  if (flags.sort !== undefined) {
     throw new CliError(
-      "--intelligence, --sort, and --min-score are only supported by the models command",
+      "--sort is only supported by the models command",
       "VALIDATION_ERROR",
       ["Run `model-runway models --help` for supported models flags"],
     );
   }
   if (flags.capability === undefined) {
     throw new CliError(
-      "select requires --capability <dim>",
+      "select requires --capability <axis>",
       "VALIDATION_ERROR",
-      ["Run `model-runway select --capability coding --difficulty medium`"],
+      ["Run `model-runway select --capability software_eng --tier A`"],
     );
   }
-  if (flags.difficulty === undefined) {
+  if (flags.minTier === undefined) {
     throw new CliError(
-      "select requires --difficulty <low|medium|high>",
+      "select requires --tier <S|A|B|C> (or --min-tier <S|A|B|C>)",
       "VALIDATION_ERROR",
-      [
-        `Run \`model-runway select --capability ${flags.capability} --difficulty medium\``,
-      ],
+      [`Run \`model-runway select --capability ${flags.capability} --tier A\``],
     );
   }
   return {
     ...flags,
     capability: flags.capability,
-    difficulty: flags.difficulty,
+    minTier: flags.minTier,
     ...(dispatch.effort !== undefined ? { effort: dispatch.effort } : {}),
     ...(dispatch.effortPolicy !== undefined
       ? { effortPolicy: dispatch.effortPolicy }
@@ -353,7 +286,7 @@ function extractSelectDispatchFlags(args: string[]): {
         throw new CliError(
           "--effort requires none, minimal, low, medium, high, xhigh, or max",
           "VALIDATION_ERROR",
-          ["Pass --effort high, or omit it to derive effort from --difficulty"],
+          ["Pass --effort high, or omit it to derive effort from --tier"],
         );
       }
       index += effortFlag.consumed;
@@ -657,12 +590,10 @@ function parseCommonFlags(
   let allowClaudeInference = false;
   let noCredentialRefresh = false;
   let profileOnly = false;
-  let intelligence: IntelligenceBucket | undefined;
   let sort: CapabilitySortKey | undefined;
   let capability: string | undefined;
-  let difficulty: DifficultyTier | undefined;
-  let minScore: number | undefined;
-  let benchmarks: string | undefined;
+  let minTier: CapabilityTier | undefined;
+  let capabilities: string | undefined;
   let allowDowngrade = false;
   let allowStale = false;
   let minRunwaySeconds: number | undefined;
@@ -736,18 +667,6 @@ function parseCommonFlags(
       profileOnly = true;
       continue;
     }
-    if (arg === "--intelligence") {
-      intelligence = parseIntelligenceValue(args[index + 1], "--intelligence");
-      index++;
-      continue;
-    }
-    if (arg.startsWith("--intelligence=")) {
-      intelligence = parseIntelligenceValue(
-        arg.slice("--intelligence=".length),
-        "--intelligence",
-      );
-      continue;
-    }
     if (arg === "--sort") {
       sort = parseSortValue(args[index + 1]);
       index++;
@@ -770,34 +689,29 @@ function parseCommonFlags(
       );
       continue;
     }
-    if (arg === "--difficulty") {
-      difficulty = parseDifficultyValue(args[index + 1]);
+    if (arg === "--tier" || arg === "--min-tier") {
+      minTier = parseTierValue(args[index + 1], arg);
       index++;
       continue;
     }
-    if (arg.startsWith("--difficulty=")) {
-      difficulty = parseDifficultyValue(arg.slice("--difficulty=".length));
+    if (arg.startsWith("--tier=")) {
+      minTier = parseTierValue(arg.slice("--tier=".length), "--tier");
       continue;
     }
-    if (arg === "--min-score") {
-      minScore = parseMinScoreValue(args[index + 1]);
+    if (arg.startsWith("--min-tier=")) {
+      minTier = parseTierValue(arg.slice("--min-tier=".length), "--min-tier");
+      continue;
+    }
+    if (arg === "--capabilities") {
+      capabilities = parseTextValue(args[index + 1], true, CAPABILITIES_VALUE);
       index++;
       continue;
     }
-    if (arg.startsWith("--min-score=")) {
-      minScore = parseMinScoreValue(arg.slice("--min-score=".length));
-      continue;
-    }
-    if (arg === "--benchmarks") {
-      benchmarks = parseTextValue(args[index + 1], true, BENCHMARKS_VALUE);
-      index++;
-      continue;
-    }
-    if (arg.startsWith("--benchmarks=")) {
-      benchmarks = parseTextValue(
-        arg.slice("--benchmarks=".length),
+    if (arg.startsWith("--capabilities=")) {
+      capabilities = parseTextValue(
+        arg.slice("--capabilities=".length),
         false,
-        BENCHMARKS_VALUE,
+        CAPABILITIES_VALUE,
       );
       continue;
     }
@@ -903,12 +817,10 @@ function parseCommonFlags(
     ...(refreshSeconds !== undefined ? { refreshSeconds } : {}),
     ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
     ...(theme !== undefined ? { theme } : {}),
-    ...(intelligence ? { intelligence } : {}),
     ...(sort ? { sort } : {}),
     ...(capability !== undefined ? { capability } : {}),
-    ...(difficulty !== undefined ? { difficulty } : {}),
-    ...(minScore !== undefined ? { minScore } : {}),
-    ...(benchmarks !== undefined ? { benchmarks } : {}),
+    ...(minTier !== undefined ? { minTier } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
     allowDowngrade,
     allowStale,
     ...(minRunwaySeconds !== undefined ? { minRunwaySeconds } : {}),
@@ -916,16 +828,15 @@ function parseCommonFlags(
   };
 }
 
-function parseIntelligenceValue(
+function parseTierValue(
   value: string | undefined,
-  flag: string,
-): IntelligenceBucket {
-  if (value === "high" || value === "medium" || value === "low") return value;
-  throw new CliError(
-    `${flag} requires high, medium, or low`,
-    "VALIDATION_ERROR",
-    ["Run `model-runway models --help` for supported models flags"],
-  );
+  flag: "--tier" | "--min-tier",
+): CapabilityTier {
+  const tier = parseCapabilityTier(value);
+  if (tier) return tier;
+  throw new CliError(`${flag} requires S, A, B, or C`, "VALIDATION_ERROR", [
+    `Example: ${flag} A`,
+  ]);
 }
 
 /** A whole-unit duration (`45s`, `5m`, `1h`) or bare seconds. */
@@ -1017,22 +928,22 @@ function parseMaxAgeValue(
 }
 
 function parseSortValue(value: string | undefined): CapabilitySortKey {
-  if (value === "runway" || value === "score") return value;
+  if (value === "tier" || value === "score" || value === "runway") return value;
   throw new CliError(
     "--sort requires a supported comparator",
     "VALIDATION_ERROR",
-    ["Supported sort keys: runway (or score with --capability)"],
+    ["Supported sort keys: tier, score, runway"],
   );
 }
 
 const CAPABILITY_VALUE = {
-  message: "--capability requires a capability name",
-  hint: "Pass --capability=<name> if the value begins with --",
+  message: "--capability requires a capability axis name",
+  hint: "Pass --capability=<axis> (e.g. software_eng, architecture, terminal_ops, global)",
 } as const;
 
-const BENCHMARKS_VALUE = {
-  message: "--benchmarks requires a path to a benchmarks JSON file",
-  hint: "Pass --benchmarks=... if the value begins with --",
+const CAPABILITIES_VALUE = {
+  message: "--capabilities requires a URL or path to a capabilities.md file",
+  hint: "Pass --capabilities=... if the value begins with --",
 } as const;
 
 /**
@@ -1051,35 +962,6 @@ function parseTextValue(
     ]);
   }
   return trimmed;
-}
-
-function parseDifficultyValue(value: string | undefined): DifficultyTier {
-  if (value === "low" || value === "medium" || value === "high") return value;
-  throw new CliError(
-    "--difficulty requires low, medium, or high",
-    "VALIDATION_ERROR",
-    ["Example: --difficulty medium"],
-  );
-}
-
-function parseMinScoreValue(value: string | undefined): number {
-  const trimmed = value?.trim() ?? "";
-  if (trimmed === "") {
-    throw new CliError(
-      "--min-score requires a non-negative number",
-      "VALIDATION_ERROR",
-      ["Example: --min-score 80"],
-    );
-  }
-  const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    throw new CliError(
-      "--min-score requires a non-negative number",
-      "VALIDATION_ERROR",
-      ["Example: --min-score 80"],
-    );
-  }
-  return parsed;
 }
 
 function parseMinRunwayValue(value: string | undefined): number {

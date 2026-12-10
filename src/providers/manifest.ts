@@ -1,14 +1,10 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseEffort, type Effort } from "../effort.js";
 import { CliError } from "../errors.js";
 import { configDir, expandHome } from "../lib/user-config.js";
-import type {
-  IntelligenceBucket,
-  ModelCatalogEntry,
-  ProviderId,
-  QuotaWindow,
-} from "../types.js";
+import type { ProviderId, QuotaWindow } from "../types.js";
 
 type QuotaWindowKind = QuotaWindow["kind"];
 
@@ -17,7 +13,6 @@ export const PROVIDERS_DIR_ENV = "MODEL_RUNWAY_PROVIDERS_DIR";
 
 const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const ENV_VAR_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const INTELLIGENCE_LEVELS = new Set<string>(["high", "medium", "low"]);
 const WINDOW_KINDS = new Set<string>([
   "session",
   "weekly",
@@ -139,12 +134,36 @@ export type ProviderSemanticsManifest = {
   requiredWindowIds?: string[];
 };
 
-export type ManifestModelEntry = {
-  id: string;
-  label: string;
-  intelligence: IntelligenceBucket;
+export type ManifestCapabilityModelRule = {
+  /** Exact model name/slug or wildcard glob (e.g. `claude-fable-*`, `gemini-*`). */
+  match: string;
+  /** Optional provider-native launch model ID override. */
+  id?: string;
+  /** Optional quota scope name (e.g. `gemini` for Antigravity). */
+  scope?: string;
+  /** Optional model-scoped quota window IDs (e.g. `["model:fable"]`). */
   windowIds?: string[];
-  aliases?: string[];
+  /** Optional supported reasoning efforts override. */
+  efforts?: Effort[];
+};
+
+export type ProviderCapabilitiesManifest = {
+  /**
+   * Lab prefixes from `capabilities.md` served by this provider
+   * (e.g. `["anthropic"]`, or `["*"]` for multi-lab aggregators).
+   */
+  labs?: string[];
+  /** Explicit `lab/model` slugs from `capabilities.md` served by this provider. */
+  slugs?: string[];
+  /**
+   * How to derive the provider model ID from `lab/model`:
+   * `"model"` (default) strips the lab prefix; `"slug"` keeps `lab/model`.
+   */
+  idFormat?: "model" | "slug";
+  /** Default quota scope when no model-specific window or rule matches. */
+  defaultScope?: string;
+  /** Per-model scope, windowId, id, or effort rules. */
+  modelRules?: ManifestCapabilityModelRule[];
 };
 
 export type ProviderManifest = {
@@ -160,7 +179,7 @@ export type ProviderManifest = {
   request?: HttpRequestManifest;
   response?: HttpResponseManifest;
   semantics?: ProviderSemanticsManifest;
-  models?: ManifestModelEntry[];
+  capabilities?: ProviderCapabilitiesManifest;
   /** Internal provenance metadata (not serialized). */
   sourcePath?: string;
   origin?: "bundled" | "user";
@@ -279,10 +298,14 @@ export function validateProviderManifest(
     raw.semantics === undefined
       ? undefined
       : validateSemantics(raw.semantics, sourcePath);
-  const models =
-    raw.models === undefined
+  const capabilities =
+    raw.capabilities === undefined
       ? undefined
-      : validateModels(raw.models, sourcePath);
+      : validateProviderCapabilitiesManifest(
+          raw.capabilities,
+          "capabilities",
+          sourcePath,
+        );
 
   if (enabled && (adapter === "http-json" || adapter === "auth-only")) {
     if (!auth || auth.length === 0) {
@@ -320,7 +343,7 @@ export function validateProviderManifest(
     ...(request !== undefined ? { request } : {}),
     ...(response !== undefined ? { response } : {}),
     ...(semantics !== undefined ? { semantics } : {}),
-    ...(models !== undefined ? { models } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
     sourcePath,
     origin,
   };
@@ -388,26 +411,6 @@ export function loadMergedProviderManifests(
       if (leftOrder !== rightOrder) return leftOrder - rightOrder;
       return left.id.localeCompare(right.id);
     });
-}
-
-/** Extract catalog model entries from a set of loaded manifests. */
-export function catalogEntriesFromManifests(
-  manifests: readonly ProviderManifest[],
-): ModelCatalogEntry[] {
-  const entries: ModelCatalogEntry[] = [];
-  for (const manifest of manifests) {
-    for (const model of manifest.models ?? []) {
-      entries.push({
-        provider: manifest.id,
-        id: model.id,
-        label: model.label,
-        intelligence: model.intelligence,
-        ...(model.windowIds ? { windowIds: model.windowIds } : {}),
-        ...(model.aliases ? { aliases: model.aliases } : {}),
-      });
-    }
-  }
-  return entries;
 }
 
 /** Collect environment variable names referenced by declarative `auth[]` sources. */
@@ -1116,49 +1119,111 @@ function validateSemantics(
   };
 }
 
-function validateModels(
+/** Validate a `capabilities` lab/model mapping block (used in manifests and config.json). */
+export function validateProviderCapabilitiesManifest(
   raw: unknown,
+  field: string,
   sourcePath: string,
-): ManifestModelEntry[] {
-  if (!Array.isArray(raw)) {
-    throw manifestError(sourcePath, "`models` must be an array");
+): ProviderCapabilitiesManifest {
+  if (!isPlainObject(raw)) {
+    throw manifestError(sourcePath, `\`${field}\` must be an object`);
   }
-  return raw.map((item, index) => {
-    const field = `models[${index}]`;
-    if (!isPlainObject(item)) {
-      throw manifestError(sourcePath, `\`${field}\` must be an object`);
-    }
-    const id = requireNonEmptyString(item.id, `${field}.id`, sourcePath);
-    const label = requireNonEmptyString(
-      item.label,
-      `${field}.label`,
-      sourcePath,
-    );
-    if (
-      typeof item.intelligence !== "string" ||
-      !INTELLIGENCE_LEVELS.has(item.intelligence)
-    ) {
+  const labs =
+    raw.labs === undefined
+      ? undefined
+      : requireStringArray(raw.labs, `${field}.labs`, sourcePath);
+  const slugs =
+    raw.slugs === undefined
+      ? undefined
+      : requireStringArray(raw.slugs, `${field}.slugs`, sourcePath);
+  let idFormat: "model" | "slug" | undefined;
+  if (raw.idFormat !== undefined) {
+    if (raw.idFormat !== "model" && raw.idFormat !== "slug") {
       throw manifestError(
         sourcePath,
-        `\`${field}.intelligence\` must be "high", "medium", or "low"`,
+        `\`${field}.idFormat\` must be "model" or "slug"`,
       );
     }
-    const windowIds =
-      item.windowIds === undefined
-        ? undefined
-        : requireStringArray(item.windowIds, `${field}.windowIds`, sourcePath);
-    const aliases =
-      item.aliases === undefined
-        ? undefined
-        : requireStringArray(item.aliases, `${field}.aliases`, sourcePath);
-    return {
-      id,
-      label,
-      intelligence: item.intelligence as IntelligenceBucket,
-      ...(windowIds ? { windowIds } : {}),
-      ...(aliases ? { aliases } : {}),
-    };
-  });
+    idFormat = raw.idFormat;
+  }
+  const defaultScope =
+    raw.defaultScope === undefined
+      ? undefined
+      : requireNonEmptyString(
+          raw.defaultScope,
+          `${field}.defaultScope`,
+          sourcePath,
+        );
+  let modelRules: ManifestCapabilityModelRule[] | undefined;
+  if (raw.modelRules !== undefined) {
+    if (!Array.isArray(raw.modelRules)) {
+      throw manifestError(
+        sourcePath,
+        `\`${field}.modelRules\` must be an array`,
+      );
+    }
+    modelRules = raw.modelRules.map((item, index) => {
+      const ruleField = `${field}.modelRules[${index}]`;
+      if (!isPlainObject(item)) {
+        throw manifestError(sourcePath, `\`${ruleField}\` must be an object`);
+      }
+      const match = requireNonEmptyString(
+        item.match,
+        `${ruleField}.match`,
+        sourcePath,
+      );
+      const id =
+        item.id === undefined
+          ? undefined
+          : requireNonEmptyString(item.id, `${ruleField}.id`, sourcePath);
+      const scope =
+        item.scope === undefined
+          ? undefined
+          : requireNonEmptyString(item.scope, `${ruleField}.scope`, sourcePath);
+      const windowIds =
+        item.windowIds === undefined
+          ? undefined
+          : requireStringArray(
+              item.windowIds,
+              `${ruleField}.windowIds`,
+              sourcePath,
+            );
+      let efforts: Effort[] | undefined;
+      if (item.efforts !== undefined) {
+        if (!Array.isArray(item.efforts)) {
+          throw manifestError(
+            sourcePath,
+            `\`${ruleField}.efforts\` must be an array of effort names`,
+          );
+        }
+        efforts = item.efforts.map((value, effortIndex) => {
+          const parsed =
+            typeof value === "string" ? parseEffort(value) : undefined;
+          if (parsed === undefined) {
+            throw manifestError(
+              sourcePath,
+              `\`${ruleField}.efforts[${effortIndex}]\` must be one of none, minimal, low, medium, high, xhigh, max`,
+            );
+          }
+          return parsed;
+        });
+      }
+      return {
+        match,
+        ...(id !== undefined ? { id } : {}),
+        ...(scope !== undefined ? { scope } : {}),
+        ...(windowIds !== undefined ? { windowIds } : {}),
+        ...(efforts !== undefined ? { efforts } : {}),
+      };
+    });
+  }
+  return {
+    ...(labs !== undefined ? { labs } : {}),
+    ...(slugs !== undefined ? { slugs } : {}),
+    ...(idFormat !== undefined ? { idFormat } : {}),
+    ...(defaultScope !== undefined ? { defaultScope } : {}),
+    ...(modelRules !== undefined ? { modelRules } : {}),
+  };
 }
 
 function requireWindowKind(

@@ -15,5 +15,8 @@
       "ansi16": "94",
       "bold": true
     }
+  },
+  "capabilities": {
+    "labs": ["deepseek"]
   }
 }

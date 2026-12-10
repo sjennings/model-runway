@@ -1,27 +1,48 @@
 export {
-  BENCHMARKS_ENV,
+  AXIS_SHORT_TO_CANONICAL,
+  CAPABILITIES_CACHE_FILE,
+  CAPABILITIES_ENV,
+  CAPABILITIES_URL,
+  CAPABILITY_TIERS,
+  DEFAULT_CAPABILITIES_TTL_SECONDS,
+  availableCapabilityAxes,
+  capabilitiesCacheFilePath,
+  capabilityProvidersFor,
+  formatTier,
+  isCapabilityTier,
+  isRemoteSource,
+  loadCapabilities,
+  meetsTier,
+  normalizeCapabilityAxis,
+  parseCapabilitiesMarkdown,
+  parseCapabilityTier,
+  resolveCapabilitiesSource,
+  resolveProviderCapabilityModels,
+  tierRank,
+  type LoadCapabilitiesOptions,
+  type ResolvedCapabilityModel,
+} from "./capabilities.js";
+export {
   DEFAULT_SELECTION_CONFIG,
-  loadBenchmarks,
-  resolveBenchmarksPath,
-  resolveDifficultyThreshold,
-  validateBenchmarks,
-} from "./benchmarks.js";
+  defaultModelRunwayConfig,
+  loadModelRunwayConfig,
+  validateSelectionConfig,
+  type CapabilityModelOverride,
+  type ModelRunwayConfig,
+  type UserCapabilitiesConfig,
+} from "./config.js";
 export {
   accountScope,
-  benchmarkedCapabilities,
-  benchmarkedProvidersFor,
+  buildCapabilityModelRecord,
+  capabilitiesSummary,
   classifyQuotaBand,
+  compareCapabilityDesc,
   createCapabilityModelsResponse,
-  resolveBenchmarkAvailability,
+  effectiveCapabilityScore,
+  resolveModelAvailability,
 } from "./capability-models.js";
 export { SNAPSHOT_ENV, fetchQuota } from "./commands.js";
-export {
-  compareModelsByRunway,
-  createModelsResponse,
-  MODEL_COMPARATORS,
-  MODEL_SORT_KEYS,
-  validateModelCatalog,
-} from "./models.js";
+export { compareModelsByRunway } from "./models.js";
 export { selectModel, type SelectModelOptions } from "./select.js";
 export {
   COST_TIERS,
@@ -34,9 +55,9 @@ export {
   type ModelPricing,
 } from "./cost-tier.js";
 export {
-  DIFFICULTY_EFFORT,
   EFFORT_LADDER,
   EFFORT_POLICIES,
+  TIER_EFFORT,
   parseEffort,
   snapEffort,
   targetEffortFor,
@@ -85,12 +106,15 @@ export {
   reloadProviders,
 } from "./providers/index.js";
 export {
+  PROVIDERS_DIR_ENV,
   bundledProvidersDir,
   loadManifestFile,
   loadMergedProviderManifests,
-  PROVIDERS_DIR_ENV,
   userProvidersDir,
+  validateProviderCapabilitiesManifest,
   validateProviderManifest,
+  type ManifestCapabilityModelRule,
+  type ProviderCapabilitiesManifest,
   type ProviderManifest,
 } from "./providers/manifest.js";
 export {

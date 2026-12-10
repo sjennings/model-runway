@@ -1,13 +1,19 @@
 import {
+  meetsTier,
+  normalizeCapabilityAxis,
+  resolveProviderCapabilityModels,
+  tierRank,
+  type ResolvedCapabilityModel,
+} from "./capabilities.js";
+import {
   DEFAULT_SELECTION_CONFIG,
-  resolveDifficultyThreshold,
-} from "./benchmarks.js";
+  type UserCapabilitiesConfig,
+} from "./config.js";
 import {
   DEFAULT_COST_BANDS,
   resolveCostTier,
   type CostBands,
 } from "./cost-tier.js";
-import { MODEL_CATALOG } from "./model-kb.js";
 import {
   compareModelIdentity,
   compareModelsByRunway,
@@ -16,23 +22,23 @@ import {
   stateSummary,
   tieGroups,
 } from "./models.js";
-import { getActiveProviderManifests } from "./providers/manifest.js";
+import {
+  getActiveProviderManifests,
+  type ProviderManifest,
+} from "./providers/manifest.js";
 import {
   SELECTION_SCALAR_KEY,
-  type BenchmarkModelEntry,
-  type BenchmarkSelectionConfig,
-  type BenchmarksConfig,
+  type CapabilitiesCatalog,
+  type CapabilitiesSourceSummary,
   type CapabilityModelRecord,
   type CapabilityModelsResponse,
   type CapabilitySortKey,
-  type DifficultyTier,
+  type CapabilityTier,
   type EffectiveAvailability,
-  type ModelCatalog,
-  type ModelCatalogEntry,
-  type ProviderId,
   type ProviderQuota,
-  type QuotaResponse,
   type QuotaBand,
+  type QuotaResponse,
+  type SelectionConfig,
 } from "./types.js";
 
 type CapabilityComparator = {
@@ -43,12 +49,46 @@ type CapabilityComparator = {
   tieKey: (model: CapabilityModelRecord) => string;
 };
 
+/** Effective numeric score for sorting/ranking within a capability axis. */
+export function effectiveCapabilityScore(
+  model: Pick<CapabilityModelRecord, "score" | "overallScore">,
+): number {
+  return model.score ?? model.overallScore;
+}
+
+/** Compare two records by capability strength (tier desc, non-provisional first, score desc). */
+export function compareCapabilityDesc(
+  left: Pick<
+    CapabilityModelRecord,
+    "tier" | "provisional" | "score" | "overallScore"
+  >,
+  right: Pick<
+    CapabilityModelRecord,
+    "tier" | "provisional" | "score" | "overallScore"
+  >,
+): number {
+  return (
+    tierRank(right.tier) - tierRank(left.tier) ||
+    Number(left.provisional) - Number(right.provisional) ||
+    effectiveCapabilityScore(right) - effectiveCapabilityScore(left)
+  );
+}
+
 const CAPABILITY_COMPARATORS: Readonly<
   Record<CapabilitySortKey, CapabilityComparator>
 > = {
+  tier: {
+    compare: compareCapabilityDesc,
+    tieKey: (model) =>
+      `${model.tier}:${model.provisional ? "p" : "c"}:${effectiveCapabilityScore(model)}`,
+  },
   score: {
-    compare: (left, right) => right.score - left.score,
-    tieKey: (model) => (model.score === 0 ? "0" : String(model.score)),
+    compare: (left, right) =>
+      effectiveCapabilityScore(right) - effectiveCapabilityScore(left) ||
+      tierRank(right.tier) - tierRank(left.tier) ||
+      Number(left.provisional) - Number(right.provisional),
+    tieKey: (model) =>
+      `${effectiveCapabilityScore(model)}:${model.tier}:${model.provisional ? "p" : "c"}`,
   },
   runway: {
     compare: compareModelsByRunway,
@@ -56,7 +96,18 @@ const CAPABILITY_COMPARATORS: Readonly<
   },
 };
 
-type SpendPriorityBands = BenchmarkSelectionConfig["spendPriorityBands"];
+type SpendPriorityBands = SelectionConfig["spendPriorityBands"];
+
+export function capabilitiesSummary(
+  catalog: CapabilitiesCatalog,
+): CapabilitiesSourceSummary {
+  return {
+    taxonomy: catalog.taxonomy,
+    updated: catalog.updated,
+    source: catalog.source,
+    ...(catalog.stale ? { stale: true } : {}),
+  };
+}
 
 /**
  * The one definition of a stale lane, shared by capability discovery and
@@ -97,7 +148,7 @@ export function spendPriorityBand(
 
 /**
  * Classify a model row's live quota headroom into a coarse band.
- * Shared by capability discovery (`models --capability`) and selection pipelines.
+ * Shared by capability discovery (`models`) and selection (`select`) pipelines.
  */
 export function classifyQuotaBand(
   state: Pick<ProviderQuota["state"], "status" | "stale">,
@@ -116,24 +167,21 @@ export function classifyQuotaBand(
 }
 
 /**
- * Join a benchmark entry to a provider lane's effective availability in order:
- * explicit `scope` -> explicit `windowIds` -> `MODEL_CATALOG` match (`provider + id`)
- * -> provider account scope (`all_models` or `all_products`).
+ * Join a resolved capability model entry to a provider lane's effective
+ * availability in order:
+ * explicit `scope` -> `windowIds` -> auto `model:<id>` match -> account scope
+ * (`all_models` or `all_products`).
  *
- * An explicit `scope` or `windowIds` is the user asserting which bound governs
- * the model, so when it matches nothing the join returns `undefined` (no
- * effective scope) instead of inheriting the catalog or account scope. Only
- * entries without an explicit join fall back to the account scope.
+ * When `entry.explicitJoin` is true (a user override asserted a specific
+ * `scope` or `windowIds`), an unmatched join returns `undefined` rather than
+ * silently inheriting the account scope.
  */
-export function resolveBenchmarkAvailability(
-  entry: BenchmarkModelEntry,
+export function resolveModelAvailability(
+  entry: ResolvedCapabilityModel,
   provider: ProviderQuota,
-  catalog: ModelCatalog = MODEL_CATALOG,
 ): EffectiveAvailability | undefined {
   const availability = provider.quotaSemantics?.effectiveAvailability ?? [];
   if (availability.length === 0) return undefined;
-
-  const explicit = hasExplicitJoin(entry);
 
   if (entry.scope) {
     const found = matchScope(availability, entry.scope);
@@ -145,19 +193,12 @@ export function resolveBenchmarkAvailability(
     if (found) return found;
   }
 
-  if (explicit) return undefined;
+  if (entry.explicitJoin) return undefined;
 
-  const catalogEntry = findCatalogEntry(entry, catalog);
-  for (const windowId of catalogEntry?.windowIds ?? []) {
-    const found = matchScope(availability, windowId);
-    if (found) return found;
-  }
+  const autoModelScope = matchScope(availability, `model:${entry.id}`);
+  if (autoModelScope) return autoModelScope;
 
   return accountScope(provider);
-}
-
-function hasExplicitJoin(entry: BenchmarkModelEntry): boolean {
-  return entry.scope !== undefined || (entry.windowIds?.length ?? 0) > 0;
 }
 
 /** The lane's account-wide scope (`all_models` or `all_products`), if reported. */
@@ -177,73 +218,71 @@ function matchScope(
   const exact = availability.find((candidate) => candidate.scope === target);
   if (exact) return exact;
   const normalized = normalizedModelScope(target);
-  return availability.find((candidate) => candidate.scope === normalized);
+  const normExact = availability.find(
+    (candidate) => candidate.scope === normalized,
+  );
+  if (normExact) return normExact;
+  const lower = normalized.toLowerCase();
+  return availability.find(
+    (candidate) => candidate.scope.toLowerCase() === lower,
+  );
 }
 
-/**
- * Providers that have at least one benchmarked model scoring `capability`
- * (optionally clearing `minScore`), returned in canonical `PROVIDER_IDS` order.
- */
-export function benchmarkedProvidersFor(
-  benchmarks: BenchmarksConfig,
-  capability: string,
-  minScore?: number,
-): ProviderId[] {
-  const present = new Set<ProviderId>();
-  for (const entry of benchmarks.models) {
-    if (!Object.hasOwn(entry.scores, capability)) continue;
-    const score = entry.scores[capability]!;
-    if (minScore !== undefined && score < minScore) continue;
-    present.add(entry.provider);
-  }
-  const ordered = getActiveProviderManifests()
-    .map((manifest) => manifest.id)
-    .filter((provider) => present.has(provider));
-  for (const provider of present) {
-    if (!ordered.includes(provider)) ordered.push(provider);
-  }
-  return ordered;
-}
-
-/** Sorted list of all distinct capability names present in `benchmarks.models`. */
-export function benchmarkedCapabilities(
-  benchmarks: BenchmarksConfig,
+function unmatchedModelWindowIds(
+  provider: ProviderQuota,
+  resolvedModels: readonly ResolvedCapabilityModel[],
 ): string[] {
-  const capabilities = new Set<string>();
-  for (const entry of benchmarks.models) {
-    for (const key of Object.keys(entry.scores)) {
-      capabilities.add(key);
+  const knownScopes = new Set<string>();
+  for (const entry of resolvedModels) {
+    if (entry.provider !== provider.provider) continue;
+    knownScopes.add(`model:${entry.id.toLowerCase()}`);
+    if (entry.scope)
+      knownScopes.add(normalizedModelScope(entry.scope).toLowerCase());
+    for (const windowId of entry.windowIds ?? []) {
+      knownScopes.add(normalizedModelScope(windowId).toLowerCase());
     }
   }
-  return [...capabilities].sort();
+  const unmatchedScopes = new Set<string>();
+  return provider.windows
+    .filter((window) => window.kind === "model")
+    .map((window) => normalizedModelScope(window.id))
+    .filter((scope) => !knownScopes.has(scope.toLowerCase()))
+    .filter((scope) => {
+      if (unmatchedScopes.has(scope)) return false;
+      unmatchedScopes.add(scope);
+      return true;
+    })
+    .map(
+      (scope) =>
+        `${provider.provider}/${provider.accountKey ? `${provider.accountKey}/` : ""}${scope}`,
+    );
 }
 
 export function createCapabilityModelsResponse(
   quota: QuotaResponse,
-  benchmarks: BenchmarksConfig,
+  catalog: CapabilitiesCatalog,
   options: {
-    capability: string;
-    difficulty?: DifficultyTier;
-    minScore?: number;
+    capability?: string;
+    minTier?: CapabilityTier;
     sort?: CapabilitySortKey;
-    catalog?: ModelCatalog;
     full?: boolean;
-    benchmarksPath?: string;
-  },
+    selection?: SelectionConfig;
+    manifests?: readonly ProviderManifest[];
+    capabilitiesConfig?: UserCapabilitiesConfig;
+    resolvedModels?: readonly ResolvedCapabilityModel[];
+  } = {},
 ): CapabilityModelsResponse {
-  const catalog = options.catalog ?? MODEL_CATALOG;
-  const threshold =
-    options.difficulty !== undefined
-      ? resolveDifficultyThreshold(
-          benchmarks.thresholds,
-          options.capability,
-          options.difficulty,
-          options.benchmarksPath,
-        )
-      : undefined;
-  const bands =
-    benchmarks.selection?.spendPriorityBands ??
-    DEFAULT_SELECTION_CONFIG.spendPriorityBands;
+  const capability = normalizeCapabilityAxis(options.capability ?? "global");
+  const selection = options.selection ?? DEFAULT_SELECTION_CONFIG;
+  const bands = selection.spendPriorityBands;
+  const manifests = options.manifests ?? getActiveProviderManifests();
+  const resolvedModels =
+    options.resolvedModels ??
+    resolveProviderCapabilityModels(
+      catalog,
+      manifests,
+      options.capabilitiesConfig,
+    );
 
   const expanded = quota.providers.some((provider) => provider.accountKey);
   const providers = expanded
@@ -252,40 +291,45 @@ export function createCapabilityModelsResponse(
         accountKey: provider.accountKey ?? "default",
       }))
     : quota.providers;
+
   const models = providers
     .flatMap((provider) =>
-      benchmarks.models
+      resolvedModels
         .filter((entry) => {
           if (entry.provider !== provider.provider) return false;
-          if (!Object.hasOwn(entry.scores, options.capability)) return false;
-          const score = entry.scores[options.capability]!;
-          if (threshold !== undefined && score < threshold) return false;
-          if (options.minScore !== undefined && score < options.minScore)
+          const rating = entry.model.ratings[capability];
+          if (!rating) return false;
+          if (
+            options.minTier !== undefined &&
+            !meetsTier(rating.tier, options.minTier)
+          ) {
             return false;
+          }
           return true;
         })
         .map((entry) =>
           buildCapabilityModelRecord(
             entry,
             provider,
-            options.capability,
+            capability,
             bands,
-            catalog,
-            benchmarks.selection?.costBands,
+            selection.costBands,
           ),
         ),
     )
     .sort(compareModelIdentity);
 
+  const unmatchedWindowIds = providers.flatMap((provider) =>
+    unmatchedModelWindowIds(provider, resolvedModels),
+  );
+
   const base = {
     generatedAt: quota.generatedAt,
     schemaVersion: (expanded ? 2 : 1) as 1 | 2,
-    capability: options.capability,
-    ...(options.difficulty !== undefined
-      ? { difficulty: options.difficulty }
-      : {}),
-    ...(threshold !== undefined ? { threshold } : {}),
-    ...(options.minScore !== undefined ? { minScore: options.minScore } : {}),
+    capabilities: capabilitiesSummary(catalog),
+    capability,
+    ...(options.minTier !== undefined ? { minTier: options.minTier } : {}),
+    ...(unmatchedWindowIds.length > 0 ? { unmatchedWindowIds } : {}),
   };
 
   if (!options.sort) {
@@ -313,23 +357,20 @@ export function createCapabilityModelsResponse(
 }
 
 export function buildCapabilityModelRecord(
-  entry: BenchmarkModelEntry,
+  entry: ResolvedCapabilityModel,
   provider: ProviderQuota,
   capability: string,
   bands: SpendPriorityBands,
-  catalog: ModelCatalog = MODEL_CATALOG,
   costBands: CostBands = DEFAULT_COST_BANDS,
 ): CapabilityModelRecord {
-  const effective = resolveBenchmarkAvailability(entry, provider, catalog);
-  const catalogEntry = findCatalogEntry(entry, catalog);
-  const label = entry.label ?? catalogEntry?.label ?? entry.id;
+  const effective = resolveModelAvailability(entry, provider);
+  const rating = entry.model.ratings[capability]!;
   // An unmatched explicit join reports no effective scope (never the account's
   // figures), but an exhausted account scope bounds every model on the lane,
-  // so it is evidence the model cannot run: report `exhausted`. Stale and
-  // unavailable providers keep precedence, as in `classifyQuotaBand`.
+  // so it is evidence the model cannot run: report `exhausted`.
   const accountExhausted =
     effective === undefined &&
-    hasExplicitJoin(entry) &&
+    entry.explicitJoin === true &&
     provider.state.status === "fresh" &&
     !isStaleLane(provider.state) &&
     accountScope(provider)?.runway?.status === "exhausted_now";
@@ -340,26 +381,30 @@ export function buildCapabilityModelRecord(
     provider: entry.provider,
     ...(provider.accountKey ? { accountKey: provider.accountKey } : {}),
     id: entry.id,
-    label,
+    slug: entry.slug,
+    label: entry.label,
     capability,
-    score: entry.scores[capability]!,
+    tier: rating.tier,
+    provisional: rating.provisional,
+    ...(rating.score !== undefined ? { score: rating.score } : {}),
+    overallScore: entry.model.overall.score,
+    overallTier: entry.model.overall.tier,
+    openWeights: entry.model.openWeights,
     ...(entry.averageTaskCost !== undefined
       ? { averageTaskCost: entry.averageTaskCost }
       : {}),
-    ...resolveCostTier(entry, costBands),
+    ...resolveCostTier(
+      {
+        ...(entry.costTier !== undefined ? { costTier: entry.costTier } : {}),
+        ...(entry.model.blendedPrice !== undefined
+          ? { blendedPrice: entry.model.blendedPrice }
+          : {}),
+      },
+      costBands,
+    ),
     band,
     quotaScopes: effective ? [effective.scope] : [],
     ...(effective ? { effective } : {}),
     state: stateSummary(provider),
   };
-}
-
-function findCatalogEntry(
-  entry: BenchmarkModelEntry,
-  catalog: ModelCatalog,
-): ModelCatalogEntry | undefined {
-  return catalog.entries.find(
-    (candidate) =>
-      candidate.provider === entry.provider && candidate.id === entry.id,
-  );
 }

@@ -16,23 +16,7 @@
       "bold": true
     }
   },
-  "models": [
-    {
-      "id": "grok-4",
-      "label": "Grok 4",
-      "intelligence": "high",
-      "aliases": ["grok-4-latest"]
-    },
-    {
-      "id": "grok-4-fast",
-      "label": "Grok 4 Fast",
-      "intelligence": "medium",
-      "aliases": ["grok-4-fast-reasoning"]
-    },
-    {
-      "id": "grok-3-mini",
-      "label": "Grok 3 Mini",
-      "intelligence": "low"
-    }
-  ]
+  "capabilities": {
+    "labs": ["xai"]
+  }
 }

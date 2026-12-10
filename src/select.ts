@@ -1,15 +1,24 @@
-import { CliError } from "./errors.js";
 import {
-  DEFAULT_SELECTION_CONFIG,
-  resolveDifficultyThreshold,
-} from "./benchmarks.js";
+  meetsTier,
+  normalizeCapabilityAxis,
+  resolveProviderCapabilityModels,
+  tierRank,
+  type ResolvedCapabilityModel,
+} from "./capabilities.js";
 import {
   accountScope,
   buildCapabilityModelRecord,
+  capabilitiesSummary,
+  compareCapabilityDesc,
+  effectiveCapabilityScore,
   isStaleLane,
   spendPriorityBand,
   spendPriorityOf,
 } from "./capability-models.js";
+import {
+  DEFAULT_SELECTION_CONFIG,
+  type UserCapabilitiesConfig,
+} from "./config.js";
 import type { Discovery } from "./discovery.js";
 import {
   DEFAULT_EFFORT_POLICY,
@@ -18,23 +27,26 @@ import {
   type Effort,
   type EffortPolicy,
 } from "./effort.js";
-import { MODEL_CATALOG } from "./model-kb.js";
+import { CliError } from "./errors.js";
+import {
+  getActiveProviderManifests,
+  type ProviderManifest,
+} from "./providers/manifest.js";
 import type { Rejection } from "./rejections.js";
 import {
-  type BenchmarkSelectionConfig,
-  type EffectiveAvailability,
-  type BenchmarksConfig,
+  type CapabilitiesCatalog,
   type CapabilityModelRecord,
-  type DifficultyTier,
-  type ModelCatalog,
+  type CapabilityTier,
+  type EffectiveAvailability,
   type ProviderId,
-  type QuotaResponse,
   type QuotaBand,
-  type SelectQuery,
+  type QuotaResponse,
   type SelectExcludedCandidate,
   type SelectExcludedCause,
+  type SelectQuery,
   type SelectReason,
   type SelectResponse,
+  type SelectionConfig,
 } from "./types.js";
 
 const FLOAT_EPSILON = 1e-12;
@@ -45,7 +57,7 @@ type MeasurableBand = "surplus" | "on_pace" | "tight";
 
 export type SelectModelOptions = {
   capability: string;
-  difficulty: DifficultyTier;
+  minTier: CapabilityTier;
   allowDowngrade?: boolean;
   allowStale?: boolean;
   minRunwaySeconds?: number;
@@ -54,35 +66,40 @@ export type SelectModelOptions = {
    * rejects larger values). The draw keeps only the low 32 bits.
    */
   seed?: number;
-  catalog?: ModelCatalog;
   full?: boolean;
-  benchmarksPath?: string;
+  /** Selection policy configuration; defaults to {@link DEFAULT_SELECTION_CONFIG}. */
+  selection?: SelectionConfig;
+  /** Provider manifests used to map `capabilities.md` labs to providers. */
+  manifests?: readonly ProviderManifest[];
+  /** Optional `config.json` capabilities overrides. */
+  capabilitiesConfig?: UserCapabilitiesConfig;
+  /** Pre-resolved provider capability models (skips manifest resolution when supplied). */
+  resolvedModels?: readonly ResolvedCapabilityModel[];
   /** Optional custom RNG returning [0, 1); ignored when `seed` is provided. */
   random?: () => number;
   /**
-   * Providers in the requested benchmark scope. Any of them absent from
-   * `quota.providers` was never probed; each of its benchmarked models for
-   * the capability that falls below the threshold is reported in `excluded[]`
-   * as `below_threshold`, without an `accountKey`.
+   * Providers in the requested scope. Any of them absent from `quota.providers`
+   * was never probed; each of its models rated for `capability` below `minTier`
+   * is reported in `excluded[]` as `below_tier`, without an `accountKey`.
    */
-  unprobedBenchmarkScope?: readonly ProviderId[];
-  /** Difficulty-to-effort policy; defaults to `selection.effortPolicy`, then `balanced`. */
+  unprobedScope?: readonly ProviderId[];
+  /** Tier-to-effort policy; defaults to `selection.effortPolicy`, then `balanced`. */
   effortPolicy?: EffortPolicy;
-  /** Explicit target effort; overrides the policy. */
+  /** Explicit target effort; overrides the policy and `capabilities.md` recommendations. */
   effort?: Effort;
   /** Active launch refusals: a matching candidate is excluded as `rejected`. */
   rejections?: readonly Rejection[];
   /**
    * Models each agent CLI offers. A candidate whose provider was discovered
    * but does not list it is excluded as `not_offered`; discovered efforts
-   * stand in when the benchmark entry lists none. Omit to skip the check.
+   * stand in when the model config lists none. Omit to skip the check.
    */
   discovery?: Discovery;
 };
 
 /**
- * Execute the 5-stage model selection pipeline:
- * 1. Capability & difficulty candidate set
+ * Execute the 5-stage model selection pipeline against `capabilities.md`:
+ * 1. Capability & tier candidate set
  * 2. Health & completion-risk gate (with optional `--allow-downgrade`)
  * 3. Shared-scope lowest-cost deduplication
  * 4. Runway tier & `spendPriority` banding with border margin `δ`
@@ -90,17 +107,20 @@ export type SelectModelOptions = {
  */
 export function selectModel(
   quota: QuotaResponse,
-  benchmarks: BenchmarksConfig,
+  catalog: CapabilitiesCatalog,
   options: SelectModelOptions,
 ): SelectResponse {
-  const catalog = options.catalog ?? MODEL_CATALOG;
-  const threshold = resolveDifficultyThreshold(
-    benchmarks.thresholds,
-    options.capability,
-    options.difficulty,
-    options.benchmarksPath,
-  );
-  const selection = benchmarks.selection ?? DEFAULT_SELECTION_CONFIG;
+  const capability = normalizeCapabilityAxis(options.capability);
+  const selection = options.selection ?? DEFAULT_SELECTION_CONFIG;
+  const manifests = options.manifests ?? getActiveProviderManifests();
+  const resolvedModels =
+    options.resolvedModels ??
+    resolveProviderCapabilityModels(
+      catalog,
+      manifests,
+      options.capabilitiesConfig,
+    );
+
   if (
     options.minRunwaySeconds !== undefined &&
     (typeof options.minRunwaySeconds !== "number" ||
@@ -122,10 +142,12 @@ export function selectModel(
   const costAbsoluteTolerance = selection.costAbsoluteTolerance ?? 0;
   const allowDowngrade = options.allowDowngrade ?? false;
   const allowStale = options.allowStale ?? false;
+  const hasExplicitEffortPolicy =
+    options.effortPolicy !== undefined || selection.effortPolicy !== undefined;
   const effortPolicy =
     options.effortPolicy ?? selection.effortPolicy ?? DEFAULT_EFFORT_POLICY;
   const targetEffort =
-    options.effort ?? targetEffortFor(options.difficulty, effortPolicy);
+    options.effort ?? targetEffortFor(options.minTier, effortPolicy);
   const rejected = new Set(
     (options.rejections ?? []).map(
       (rejection) => `${rejection.provider}\0${rejection.model}`,
@@ -141,11 +163,11 @@ export function selectModel(
       }))
     : quota.providers;
   const schemaVersion = (expanded ? 2 : 1) as 1 | 2;
+  const capabilities = capabilitiesSummary(catalog);
 
   const query: SelectQuery = {
-    capability: options.capability,
-    difficulty: options.difficulty,
-    threshold,
+    capability,
+    minTier: options.minTier,
     minRunwaySeconds,
     minPercentRemaining,
     allowDowngrade,
@@ -156,36 +178,43 @@ export function selectModel(
     discovery: discovery !== undefined,
   };
 
-  // Stage 1: Capability & difficulty candidate set expanded across provider lanes.
-  // Each candidate carries the availability its Stage 2 gate checks: its own
-  // joined scope, or, for an unjoined candidate, the lane's account scope,
-  // which bounds every model on the lane. The account scope is gate evidence
-  // only; the reported record keeps no `effective` and `quotaScopes: []`.
+  // Stage 1: Capability candidate set expanded across provider lanes.
   const gated: {
     candidate: CapabilityModelRecord;
     gateScope?: EffectiveAvailability;
     launchCause?: SelectExcludedCause;
   }[] = providers.flatMap((provider) =>
-    benchmarks.models
+    resolvedModels
       .filter((entry) => {
         if (entry.provider !== provider.provider) return false;
-        if (!Object.hasOwn(entry.scores, options.capability)) return false;
-        const score = entry.scores[options.capability];
-        return typeof score === "number" && Number.isFinite(score);
+        return entry.model.ratings[capability] !== undefined;
       })
       .map((entry) => {
         const candidate = buildCapabilityModelRecord(
           entry,
           provider,
-          options.capability,
+          capability,
           bands,
-          catalog,
           selection.costBands,
         );
         const offered = discovery?.get(entry.provider)?.models;
+        const modelRecommended =
+          entry.model.recommendedEfforts?.[capability] ??
+          entry.model.recommendedDefaultEffort;
+        const desiredEffort =
+          options.effort ??
+          (hasExplicitEffortPolicy
+            ? targetEffort
+            : (modelRecommended ?? targetEffort));
         const efforts = entry.efforts ?? offered?.get(entry.id)?.efforts;
         if (efforts !== undefined) {
-          candidate.effort = snapEffort(targetEffort, efforts);
+          candidate.effort = snapEffort(desiredEffort, efforts);
+        } else if (
+          options.effort === undefined &&
+          !hasExplicitEffortPolicy &&
+          modelRecommended !== undefined
+        ) {
+          candidate.effort = modelRecommended;
         }
         const launchCause: SelectExcludedCause | undefined = rejected.has(
           `${entry.provider}\0${entry.id}`,
@@ -203,9 +232,7 @@ export function selectModel(
       }),
   );
 
-  // Stage 2: Health & completion-risk gate. One cause function feeds both
-  // the filter (no cause) and `excluded[]` (the first cause that applies).
-  // An agent that cannot launch the model rules it out before any quota check.
+  // Stage 2: Health & completion-risk gate.
   const withCause = gated.map(({ candidate, gateScope, launchCause }) => ({
     candidate,
     healthCause:
@@ -222,8 +249,8 @@ export function selectModel(
     .filter(({ healthCause }) => healthCause === undefined)
     .map(({ candidate }) => candidate);
 
-  const primarySurvivors = stage2Survivors.filter(
-    (candidate) => candidate.score >= threshold,
+  const primarySurvivors = stage2Survivors.filter((candidate) =>
+    meetsTier(candidate.tier, options.minTier),
   );
 
   let survivors: CapabilityModelRecord[];
@@ -234,14 +261,24 @@ export function selectModel(
     survivors = primarySurvivors;
   } else if (allowDowngrade && stage2Survivors.length > 0) {
     // Stale lanes rank below fresh ones: draw the downgraded pick from the
-    // top score among fresh survivors, using stale survivors only when no
-    // fresh one exists.
+    // highest tier (and highest score within that tier) among fresh survivors,
+    // using stale survivors only when no fresh one exists.
     const fresh = stage2Survivors.filter(
       (candidate) => !isStaleLane(candidate.state),
     );
     const pickFrom = fresh.length > 0 ? fresh : stage2Survivors;
-    const maxScore = Math.max(...pickFrom.map((candidate) => candidate.score));
-    survivors = pickFrom.filter((candidate) => candidate.score === maxScore);
+    const maxTier = Math.max(
+      ...pickFrom.map((candidate) => tierRank(candidate.tier)),
+    );
+    const topTier = pickFrom.filter(
+      (candidate) => tierRank(candidate.tier) === maxTier,
+    );
+    const maxScore = Math.max(
+      ...topTier.map((candidate) => effectiveCapabilityScore(candidate)),
+    );
+    survivors = topTier.filter(
+      (candidate) => effectiveCapabilityScore(candidate) === maxScore,
+    );
     const picked = new Set(survivors);
     downgradedRest = stage2Survivors.filter(
       (candidate) => !picked.has(candidate),
@@ -251,18 +288,12 @@ export function selectModel(
     survivors = [];
   }
 
-  // Every Stage 1 candidate that does not reach Stage 3, with its first cause:
-  // the threshold, then the provider state, exhaustion, runway, and reserve.
-  // Under a downgrade every healthy sub-threshold candidate reaches Stage 3.
-  // When the threshold is relaxed (downgrade with no threshold-clearing
-  // survivor), a sub-threshold candidate reports its health cause instead; a
-  // healthy one is used, so it is not excluded.
-  const thresholdRelaxed = allowDowngrade && primarySurvivors.length === 0;
+  const tierRelaxed = allowDowngrade && primarySurvivors.length === 0;
   const excluded: SelectExcludedCandidate[] = [];
   for (const { candidate, healthCause } of withCause) {
     const cause: SelectExcludedCause | undefined =
-      candidate.score < threshold && !thresholdRelaxed
-        ? "below_threshold"
+      !meetsTier(candidate.tier, options.minTier) && !tierRelaxed
+        ? "below_tier"
         : healthCause;
     if (cause === undefined) continue;
     excluded.push({
@@ -274,21 +305,20 @@ export function selectModel(
       cause,
     });
   }
-  if (options.unprobedBenchmarkScope) {
+  if (options.unprobedScope) {
     const probed = new Set(
       quota.providers.map((provider) => provider.provider),
     );
-    const scope = new Set(options.unprobedBenchmarkScope);
-    for (const entry of benchmarks.models) {
+    const scope = new Set(options.unprobedScope);
+    for (const entry of resolvedModels) {
       if (!scope.has(entry.provider) || probed.has(entry.provider)) continue;
-      if (!Object.hasOwn(entry.scores, options.capability)) continue;
-      const score = entry.scores[options.capability];
-      if (typeof score !== "number" || !Number.isFinite(score)) continue;
-      if (score >= threshold) continue;
+      const rating = entry.model.ratings[capability];
+      if (!rating) continue;
+      if (meetsTier(rating.tier, options.minTier)) continue;
       excluded.push({
         provider: entry.provider,
         id: entry.id,
-        cause: "below_threshold",
+        cause: "below_tier",
       });
     }
   }
@@ -298,6 +328,7 @@ export function selectModel(
     return {
       generatedAt: quota.generatedAt,
       schemaVersion,
+      capabilities,
       query,
       selected: null,
       reason: "no_eligible_model",
@@ -325,8 +356,6 @@ export function selectModel(
     costRelativeTolerance,
     costAbsoluteTolerance,
   );
-  // Ordinal, not locale-aware: the seeded pick must not depend on the
-  // machine's locale.
   drawPool.sort(compareOrdinalIdentity);
 
   const rng =
@@ -353,10 +382,11 @@ export function selectModel(
   const remainingEligible = deduped
     .filter((candidate) => !drawPoolSet.has(candidate))
     .sort(compareFallbackOrder);
-  // Downgrade: every other healthy sub-threshold candidate follows, by score.
-  // One sharing a scope with an already-kept candidate is deduplicated away.
   const keptScopes = new Set(deduped.map(sharedScopeKey));
-  const downgradedFallbacks = dedupeSharedScopes(downgradedRest)
+  const downgradedFallbacks = dedupeSharedScopes(
+    downgradedRest,
+    compareDowngradeScopeRepresentative,
+  )
     .filter((candidate) => !keptScopes.has(sharedScopeKey(candidate)))
     .sort(compareDowngradeFallbackOrder);
   const fallbacks = [
@@ -368,6 +398,7 @@ export function selectModel(
   return {
     generatedAt: quota.generatedAt,
     schemaVersion,
+    capabilities,
     query,
     selected,
     reason,
@@ -379,14 +410,6 @@ export function selectModel(
   };
 }
 
-/**
- * Gate one candidate on its lane state and on `gateScope`: the candidate's
- * joined scope, or its lane's account scope when it is unjoined. Joined and
- * unjoined candidates share this one check so they cannot diverge. Returns the
- * first cause that excludes the candidate (provider state, then exhaustion,
- * runway, and reserve), or `undefined` when it passes. With no `gateScope`, a
- * fresh candidate passes (as `unmeasured_quota`).
- */
 function completionRiskCause(
   state: CapabilityModelRecord["state"],
   gateScope: EffectiveAvailability | undefined,
@@ -427,12 +450,16 @@ function completionRiskCause(
 
 function dedupeSharedScopes(
   candidates: readonly CapabilityModelRecord[],
+  compare: (
+    left: CapabilityModelRecord,
+    right: CapabilityModelRecord,
+  ) => number = compareScopeRepresentative,
 ): CapabilityModelRecord[] {
   const bestByScope = new Map<string, CapabilityModelRecord>();
   for (const candidate of candidates) {
     const scopeKey = sharedScopeKey(candidate);
     const existing = bestByScope.get(scopeKey);
-    if (!existing || compareScopeRepresentative(candidate, existing) < 0) {
+    if (!existing || compare(candidate, existing) < 0) {
       bestByScope.set(scopeKey, candidate);
     }
   }
@@ -440,15 +467,13 @@ function dedupeSharedScopes(
 }
 
 function sharedScopeKey(candidate: CapabilityModelRecord): string {
-  // An unjoined candidate has no evidence of sharing quota with any other
-  // model, so it keys by its own id and never collapses with another.
   const scope = candidate.effective?.scope ?? `unjoined:${candidate.id}`;
   return `${candidate.provider}\0${candidate.accountKey ?? ""}\0${scope}`;
 }
 
 function bandCandidates(
   candidates: readonly CapabilityModelRecord[],
-  bands: BenchmarkSelectionConfig["spendPriorityBands"],
+  bands: SelectionConfig["spendPriorityBands"],
   borderMargin: number,
 ): {
   winningQuotaPool: CapabilityModelRecord[];
@@ -516,11 +541,6 @@ function bandCandidates(
   return { winningQuotaPool, winningBand, reason };
 }
 
-/**
- * The cost a pool is compared on: `averageTaskCost` when any candidate has
- * one, else the blended list price when any has one. The two are never mixed
- * in one comparison, since one is per task and the other per million tokens.
- */
 type CostKey = "averageTaskCost" | "blendedPrice";
 
 function costKeyFor(
@@ -594,7 +614,6 @@ function compareCostAsc(
   }
   if (leftCost !== undefined) return -1;
   if (rightCost !== undefined) return 1;
-  // Neither has a task cost: fall back to the blended list price.
   const leftPrice = left.blendedPrice;
   const rightPrice = right.blendedPrice;
   if (leftPrice !== undefined && rightPrice !== undefined) {
@@ -611,7 +630,19 @@ function compareScopeRepresentative(
 ): number {
   return (
     compareCostAsc(left, right) ||
-    right.score - left.score ||
+    compareCapabilityDesc(left, right) ||
+    compareOrdinal(left.id, right.id)
+  );
+}
+
+/** Under downgrade, represent each shared scope by its strongest capability first, then lowest cost. */
+function compareDowngradeScopeRepresentative(
+  left: CapabilityModelRecord,
+  right: CapabilityModelRecord,
+): number {
+  return (
+    compareCapabilityDesc(left, right) ||
+    compareCostAsc(left, right) ||
     compareOrdinal(left.id, right.id)
   );
 }
@@ -624,18 +655,17 @@ function compareFallbackOrder(
     runwayTierOf(left) - runwayTierOf(right) ||
     quotaBandRank(left.band) - quotaBandRank(right.band) ||
     compareCostAsc(left, right) ||
-    right.score - left.score ||
+    compareCapabilityDesc(left, right) ||
     compareOrdinalIdentity(left, right)
   );
 }
 
-/** Downgraded fallbacks: score first, then runway tier, band, cost, identity. */
 function compareDowngradeFallbackOrder(
   left: CapabilityModelRecord,
   right: CapabilityModelRecord,
 ): number {
   return (
-    right.score - left.score ||
+    compareCapabilityDesc(left, right) ||
     runwayTierOf(left) - runwayTierOf(right) ||
     quotaBandRank(left.band) - quotaBandRank(right.band) ||
     compareCostAsc(left, right) ||
@@ -643,12 +673,6 @@ function compareDowngradeFallbackOrder(
   );
 }
 
-/**
- * Every select ordering (draw pool, scope representative, fallbacks,
- * excluded rows) breaks ties by plain ordinal comparison of
- * `(provider, accountKey, id)`, so a seeded pick and its output are the same
- * under every locale.
- */
 function compareOrdinalIdentity(
   left: { provider: string; accountKey?: string; id: string },
   right: { provider: string; accountKey?: string; id: string },

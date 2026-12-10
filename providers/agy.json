@@ -15,5 +15,14 @@
       "ansi16": "93",
       "bold": true
     }
+  },
+  "capabilities": {
+    "labs": ["google"],
+    "modelRules": [
+      {
+        "match": "gemini-*",
+        "scope": "gemini"
+      }
+    ]
   }
 }

@@ -5,8 +5,9 @@ import type { TuiShow } from "../tui.js";
 import { readJsonFile } from "./fs.js";
 
 /**
- * The model-runway user configuration directory, shared by `config.json` and
- * `benchmarks.json`: `$XDG_CONFIG_HOME/model-runway`, else `~/.config/model-runway`.
+ * The model-runway user configuration directory (`config.json` and custom
+ * `providers/*.json`): `$XDG_CONFIG_HOME/model-runway`, else
+ * `~/.config/model-runway`.
  */
 export function configDir(
   environment: Record<string, string | undefined> = process.env,

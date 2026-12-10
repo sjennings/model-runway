@@ -1,4 +1,4 @@
-import type { CostBands, CostTier, ModelPricing } from "./cost-tier.js";
+import type { CostBands, CostTier } from "./cost-tier.js";
 import type { Effort, EffortPolicy } from "./effort.js";
 import type { BufferRow, HeldWindow, Reservation } from "./reservations.js";
 
@@ -461,78 +461,88 @@ export type AuthProviderReport = {
   sources: AuthSourceReport[];
 };
 
-/** A coarse editorial classification relative to the current model frontier. */
-export type IntelligenceBucket = "high" | "medium" | "low";
-
-/** Native-provider model knowledge used by the `models` evidence join. */
-export type ModelCatalogEntry = {
-  provider: ProviderId;
-  id: string;
-  label: string;
-  intelligence: IntelligenceBucket;
-  /** Known model-scoped quota window IDs, without period suffixes. */
-  windowIds?: string[];
-  /** Human-facing or provider naming aliases, never launch identifiers. */
-  aliases?: string[];
-  notes?: string;
-};
-
-export type ModelCatalog = {
-  /** ISO calendar date for this reviewed catalog snapshot. */
-  version: string;
-  provenance: string;
-  entries: ModelCatalogEntry[];
-};
-
 export type ProviderStateSummary = Pick<
   ProviderQuota["state"],
   "status" | "stale" | "authStatus" | "reason" | "remedyCommand"
 >;
 
-export type ModelQuotaRecord = {
+export type ModelReference = {
+  provider: ProviderId;
   accountKey?: string;
-  provider: ModelCatalogEntry["provider"];
   id: string;
-  label: string;
-  intelligence: IntelligenceBucket;
-  /** The effective availability scope used as evidence for this row. */
-  quotaScopes: string[];
-  /** Omitted when quota relationships are unavailable or unknown. */
-  effective?: EffectiveAvailability;
-  state: ProviderStateSummary;
 };
 
-export type ModelReference = Pick<
-  ModelQuotaRecord,
-  "provider" | "accountKey" | "id"
+/** Capability tier from Prime Radiant `capabilities.md` (`S` highest .. `C` lowest). */
+export type CapabilityTier = "S" | "A" | "B" | "C";
+
+/** A model's rating on one capability axis from `capabilities.md`. */
+export type CapabilityRating = {
+  tier: CapabilityTier;
+  /** True when marked with `*` (thin/provisional evidence) in `capabilities.md`. */
+  provisional: boolean;
+  /** Exact Beta-IRT score when reported for this axis (Section 1, or overall index for `global`). */
+  score?: number;
+};
+
+export type CapabilityAxisInfo = {
+  id: string;
+  title: string;
+  description?: string;
+};
+
+/** One active model parsed from Prime Radiant `capabilities.md`. */
+export type CapabilityModel = {
+  /** Canonical `lab/model` slug, e.g. `anthropic/claude-fable-5-2`. */
+  slug: string;
+  /** Lowercased lab prefix before `/`, e.g. `anthropic`. */
+  lab: string;
+  /** Model identifier after `/`, e.g. `claude-fable-5-2`. */
+  model: string;
+  /** 3:1 blended paid API price in USD per 1M tokens. */
+  blendedPrice?: number;
+  /** Reasoning effort at which the model was evaluated (`none`..`max` or `default`). */
+  evaluatedEffort?: Effort | "default";
+  /** Recommended default effort from Section 3 `(rec def=...)`. */
+  recommendedDefaultEffort?: Effort;
+  /** Per-axis recommended efforts from Section 3 `(rec arch=high,...)`, keyed by canonical axis. */
+  recommendedEfforts?: Record<string, Effort>;
+  /** Optional prose note on reasoning effort behavior from Section 3. */
+  effortNote?: string;
+  /** Whether the model has open weights. */
+  openWeights: boolean;
+  /** Optional open-weights parameter / RAM note (e.g. `35B <=64GB`). */
+  openWeightsNote?: string;
+  /** Overall Beta-IRT rating from `overall:T(N)`. */
+  overall: CapabilityRating & { score: number };
+  /** Ratings keyed by canonical axis name (always includes `global` = `overall`). */
+  ratings: Record<string, CapabilityRating>;
+};
+
+export type CapabilitiesCatalog = {
+  /** Taxonomy version from header, e.g. `2026-12`. */
+  taxonomy: string;
+  /** Last-updated calendar date from header, e.g. `2026-12-09`. */
+  updated: string;
+  /** Source URL or local file path that supplied this catalog. */
+  source: string;
+  /** True when a cached copy was returned after a failed remote refresh. */
+  stale?: boolean;
+  /** Axis metadata parsed from Section 1. */
+  axes: Record<string, CapabilityAxisInfo>;
+  /** Active models in document order (highest overall index first). */
+  models: CapabilityModel[];
+  /** Currently uncalibrated axes listed in Section 4. */
+  uncalibratedAxes?: string[];
+};
+
+export type CapabilitiesSourceSummary = Pick<
+  CapabilitiesCatalog,
+  "taxonomy" | "updated" | "source" | "stale"
 >;
 
-/** Opt-in ordering keys. Future keys require their own evidence and docs. */
-export type ModelSortKey = "runway";
-
-export type ModelSortResult = {
-  key: ModelSortKey;
-  /** Groups with equal comparator evidence, never hidden behind array order. */
-  tieGroups: ModelReference[][];
-};
-
-export type ModelsResponse = {
-  generatedAt: string;
-  schemaVersion: 1 | 2;
-  catalog: Pick<ModelCatalog, "version" | "provenance">;
-  models: ModelQuotaRecord[];
-  /** Provider/model window scopes with no corresponding catalog entry. */
-  unmatchedWindowIds?: string[];
-  /** Present only when an explicit comparator was requested. */
-  sort?: ModelSortResult;
-};
-
-/** Task difficulty tier mapped to numeric thresholds in `benchmarks.json`. */
-export type DifficultyTier = "low" | "medium" | "high";
-
 /**
- * Coarse quota headroom band for a benchmarked model row. Shared by capability
- * discovery (`models --capability`) and selection pipelines.
+ * Coarse quota headroom band for a capability model row. Shared by capability
+ * discovery (`models`) and selection (`select`) pipelines.
  */
 export type QuotaBand =
   | "surplus"
@@ -543,18 +553,7 @@ export type QuotaBand =
   | "stale"
   | "unavailable";
 
-export type BenchmarkTierThresholds = {
-  low: number;
-  medium: number;
-  high: number;
-};
-
-/** Flat thresholds for all capabilities, or per-capability thresholds. */
-export type BenchmarkThresholds =
-  | BenchmarkTierThresholds
-  | Record<string, BenchmarkTierThresholds>;
-
-export type BenchmarkSelectionConfig = {
+export type SelectionConfig = {
   minRunwaySeconds: number;
   minPercentRemaining: number;
   spendPriorityBands: {
@@ -571,7 +570,7 @@ export type BenchmarkSelectionConfig = {
   costAbsoluteTolerance?: number;
   /** Blended-price cut points for the four cost tiers; default `[1, 5, 12]`. */
   costBands?: CostBands;
-  /** How difficulty maps to reasoning effort; default `balanced`. */
+  /** How tier maps to reasoning effort; default `balanced`. */
   effortPolicy?: EffortPolicy;
   /** How long a `select --reserve` hold lasts at most; default 7200. */
   reservationTtlSeconds?: number;
@@ -579,29 +578,7 @@ export type BenchmarkSelectionConfig = {
   reservationBuffers?: Partial<Record<CostTier, Partial<BufferRow>>>;
 };
 
-export type BenchmarkModelEntry = {
-  provider: ProviderId;
-  id: string;
-  label?: string;
-  scope?: string;
-  windowIds?: string[];
-  scores: Record<string, number>;
-  averageTaskCost?: number;
-  /** Maker list price; banded into `costTier` by `selection.costBands`. */
-  pricing?: ModelPricing;
-  /** Explicit cost tier; wins over `pricing`. */
-  costTier?: CostTier;
-  /** Efforts the agent accepts for this model; wins over discovered ones. */
-  efforts?: Effort[];
-};
-
-export type BenchmarksConfig = {
-  thresholds: BenchmarkThresholds;
-  selection: BenchmarkSelectionConfig;
-  models: BenchmarkModelEntry[];
-};
-
-export type CapabilitySortKey = "score" | "runway";
+export type CapabilitySortKey = "tier" | "score" | "runway";
 
 export type CapabilitySortResult = {
   key: CapabilitySortKey;
@@ -613,18 +590,31 @@ export type CapabilityModelRecord = {
   accountKey?: string;
   provider: ProviderId;
   id: string;
+  /** Canonical `lab/model` slug from `capabilities.md`. */
+  slug: string;
   label: string;
   capability: string;
-  score: number;
+  /** Capability tier on `capability` (`S`, `A`, `B`, `C`). */
+  tier: CapabilityTier;
+  /** True when the rating carries a `*` provisional marker in `capabilities.md`. */
+  provisional: boolean;
+  /** Exact Beta-IRT score on `capability` when reported (Section 1, or overall index for `global`). */
+  score?: number;
+  /** Overall Beta-IRT index (`overall:T(N)` from Section 3). */
+  overallScore: number;
+  /** Overall tier (`overall:T(N)` from Section 3). */
+  overallTier: CapabilityTier;
+  /** Open-weights indicator from `capabilities.md`. */
+  openWeights: boolean;
   averageTaskCost?: number;
-  /** From `costTier`, else `pricing` banded by `selection.costBands`. */
+  /** From config override `costTier`, else `blendedPrice` banded by `selection.costBands`. */
   costTier?: CostTier;
-  /** `(3 × inputPerM + outputPerM) / 4`, USD per million tokens. */
+  /** 3:1 blended paid API `$/1M` tokens from `capabilities.md`. */
   blendedPrice?: number;
   /**
-   * `select` only: the target effort snapped to what this model accepts;
-   * `null` when it accepts none. Absent when its efforts are unknown, in
-   * which case the target is passed through as `targetEffort`.
+   * `select` only: resolved reasoning effort snapped to what this model
+   * accepts (`null` when it accepts none). Absent when its supported efforts
+   * are unknown and `capabilities.md` makes no per-model recommendation.
    */
   effort?: Effort | null;
   band: QuotaBand;
@@ -638,11 +628,12 @@ export type CapabilityModelRecord = {
 export type CapabilityModelsResponse = {
   generatedAt: string;
   schemaVersion: 1 | 2;
+  capabilities: CapabilitiesSourceSummary;
   capability: string;
-  difficulty?: DifficultyTier;
-  threshold?: number;
-  minScore?: number;
+  minTier?: CapabilityTier;
   models: CapabilityModelRecord[];
+  /** Provider/model window scopes with no matching mapped capability model. */
+  unmatchedWindowIds?: string[];
   /** Present only when an explicit comparator was requested. */
   sort?: CapabilitySortResult;
   /** Full provider diagnostics, present only when `--full` is requested. */
@@ -662,11 +653,11 @@ export type SelectReason =
 
 /**
  * Why a Stage 1 candidate did not reach Stage 3, in precedence order: the
- * difficulty threshold, then the provider state, then exhaustion, runway, and
- * reserve. Exactly one cause is reported per candidate.
+ * tier requirement, then launch checks (`rejected` / `not_offered`), then the
+ * provider state, exhaustion, runway, and reserve.
  */
 export type SelectExcludedCause =
-  | "below_threshold"
+  | "below_tier"
   | "auth_required"
   | "rate_limited"
   | "error"
@@ -688,15 +679,14 @@ export type SelectExcludedCandidate = {
 
 export type SelectQuery = {
   capability: string;
-  difficulty: DifficultyTier;
-  threshold: number;
+  minTier: CapabilityTier;
   minRunwaySeconds: number;
   minPercentRemaining: number;
   allowDowngrade: boolean;
   allowStale: boolean;
   seed?: number;
   effortPolicy: EffortPolicy;
-  /** Effort the difficulty asks for (or `--effort`), before per-model snapping. */
+  /** Policy target (or `--effort`) before per-model recommendations and snapping. */
   targetEffort: Effort;
   /** False when `--no-discovery` turned off the CLI model-list check. */
   discovery: boolean;
@@ -705,6 +695,7 @@ export type SelectQuery = {
 export type SelectResponse = {
   generatedAt: string;
   schemaVersion: 1 | 2;
+  capabilities: CapabilitiesSourceSummary;
   query: SelectQuery;
   selected: CapabilityModelRecord | null;
   reason: SelectReason;
