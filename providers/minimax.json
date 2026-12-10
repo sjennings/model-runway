@@ -17,6 +17,12 @@
     }
   },
   "capabilities": {
-    "labs": ["minimax"]
+    "labs": ["minimax"],
+    "modelRules": [
+      {
+        "match": "*",
+        "windowIds": ["model:general"]
+      }
+    ]
   }
 }

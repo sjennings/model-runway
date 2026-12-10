@@ -116,6 +116,28 @@ function freshCodex(rem = 90): ProviderQuota {
   );
 }
 
+function freshMiniMax(rem = 60): ProviderQuota {
+  return withQuotaSemantics(
+    {
+      provider: "minimax",
+      label: "MiniMax",
+      windows: [
+        {
+          id: "model:general:5h",
+          label: "general 5h",
+          kind: "model",
+          percentRemaining: rem,
+          percentUsed: 100 - rem,
+          windowSeconds: 18_000,
+          resetsAt: "2026-12-10T15:00:00.000Z",
+        },
+      ],
+      state: { status: "fresh", stale: false },
+    },
+    GENERATED_AT,
+  );
+}
+
 describe("resolveModelAvailability", () => {
   it("joins Claude fable models to model:fable when present and falls back to all_models otherwise", () => {
     const resolved = resolveProviderCapabilityModels(
@@ -154,6 +176,37 @@ describe("resolveModelAvailability", () => {
     expect(
       resolveModelAvailability(neon, lane)?.effectivePercentRemaining,
     ).toBe(75);
+  });
+
+  it("joins every MiniMax model to the shared model:general window", () => {
+    const resolved = resolveProviderCapabilityModels(
+      CATALOG,
+      getActiveProviderManifests(),
+    );
+    const minimax = resolved.filter((entry) => entry.provider === "minimax");
+    expect(minimax.map((entry) => entry.id).sort()).toEqual([
+      "MiniMax-M3.1-Flash",
+      "MiniMax-M4",
+    ]);
+    const lane = freshMiniMax(60);
+    for (const entry of minimax) {
+      expect(resolveModelAvailability(entry, lane)).toMatchObject({
+        scope: "model:general",
+        effectivePercentRemaining: 60,
+      });
+    }
+
+    const response = createCapabilityModelsResponse(
+      { generatedAt: GENERATED_AT, schemaVersion: 5, providers: [lane] },
+      CATALOG,
+      { capability: "software_eng" },
+    );
+    expect(response.unmatchedWindowIds).toBeUndefined();
+    const bands = response.models
+      .filter((m) => m.provider === "minimax")
+      .map((m) => m.band);
+    expect(bands).toHaveLength(2);
+    expect(bands).not.toContain("unmeasured_quota");
   });
 
   it("does not fall back to account scope when an explicit user override scope is unmatched", () => {
