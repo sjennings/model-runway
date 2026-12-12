@@ -63,6 +63,7 @@ import {
 } from "./render.js";
 import { selectModel } from "./select.js";
 import { discoverModels } from "./discovery.js";
+import { checkOrcaLaunchable, orcaModelsReport } from "./orca-models.js";
 import {
   activeRejections,
   clearRejections,
@@ -578,6 +579,27 @@ export async function selectCommand(
       : undefined;
   const rejections = activeRejections();
   const selection = config.selection;
+
+  // Every candidate `select` can consider: a mapped model rated on the
+  // capability whose provider lane was probed. Each needed Orca agent is
+  // queried once; a failed query fails open.
+  const probed = new Set(quota.providers.map((provider) => provider.provider));
+  const orcaCheck = await checkOrcaLaunchable({
+    models: resolvedModels
+      .filter(
+        (entry) =>
+          probed.has(entry.provider) &&
+          entry.model.ratings[capability] !== undefined,
+      )
+      .map((entry) => ({ provider: entry.provider, id: entry.id })),
+    settings: {
+      ...config.orcaModels,
+      enabled:
+        config.orcaModels.enabled &&
+        process.env[ORCA_MODELS_ENV]?.trim() !== "0",
+    },
+  });
+
   const select = (adjusted: QuotaResponse) =>
     selectModel(adjusted, catalog, {
       capability,
@@ -602,6 +624,7 @@ export async function selectCommand(
         : {}),
       rejections,
       ...(discovery !== undefined ? { discovery } : {}),
+      ...(orcaCheck.enabled ? { orcaUnlisted: orcaCheck.unlisted } : {}),
     });
 
   let response: SelectResponse;
@@ -662,6 +685,9 @@ export async function selectCommand(
     throw ledgerError(error);
   }
   if (held.length > 0) response = { ...response, held };
+  if (orcaCheck.enabled) {
+    response = { ...response, orcaModels: orcaModelsReport(orcaCheck) };
+  }
 
   // Fail-closed contract: provider failures are excluded in Stage 2 and yield
   // either another healthy pick or `selected: null` + `no_eligible_model` (exit 0).
@@ -672,6 +698,13 @@ export async function selectCommand(
 
 /** Set to `0` to skip reading agent CLIs' cached model lists in `select`. */
 export const DISCOVERY_ENV = "MODEL_RUNWAY_DISCOVERY";
+
+/**
+ * Set to `0` to skip asking Orca which models each launching agent lists.
+ * `config.json`'s `orcaModels.enabled` is the durable switch; this is the
+ * per-process opt-out.
+ */
+export const ORCA_MODELS_ENV = "MODEL_RUNWAY_ORCA_MODELS";
 
 function ledgerError(error: unknown): unknown {
   if (

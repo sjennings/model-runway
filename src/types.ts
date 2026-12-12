@@ -1,5 +1,6 @@
 import type { CostBands, CostTier } from "./cost-tier.js";
 import type { Effort, EffortPolicy } from "./effort.js";
+import type { OrcaModelsReport } from "./orca-models.js";
 import type { BufferRow, HeldWindow, Reservation } from "./reservations.js";
 
 export type BuiltinProviderId =
@@ -667,7 +668,8 @@ export type SelectExcludedCause =
   | "below_runway"
   | "below_reserve"
   | "rejected"
-  | "not_offered";
+  | "not_offered"
+  | "not_listed";
 
 export type SelectExcludedCandidate = {
   provider: ProviderId;
@@ -675,6 +677,8 @@ export type SelectExcludedCandidate = {
   accountKey?: string;
   id: string;
   cause: SelectExcludedCause;
+  /** Why the model was skipped; present on `not_listed` rows. */
+  reason?: string;
 };
 
 export type SelectQuery = {
@@ -690,6 +694,8 @@ export type SelectQuery = {
   targetEffort: Effort;
   /** False when `--no-discovery` turned off the CLI model-list check. */
   discovery: boolean;
+  /** False when the Orca launch-agent model-list check was turned off. */
+  orcaModels: boolean;
 };
 
 export type SelectResponse = {
@@ -714,4 +720,9 @@ export type SelectResponse = {
   reservation?: Reservation;
   /** Full provider diagnostics, present only when `--full` is requested. */
   providers?: ProviderQuota[];
+  /**
+   * The Orca launch-agent model-list check: which agents answered, which
+   * models it skipped, and every fail-open note. Present when the check ran.
+   */
+  orcaModels?: OrcaModelsReport;
 };

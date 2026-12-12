@@ -95,6 +95,12 @@ export type SelectModelOptions = {
    * stand in when the model config lists none. Omit to skip the check.
    */
   discovery?: Discovery;
+  /**
+   * Reasons the Orca agent that would launch a model does not list it, keyed
+   * `provider\0id` ({@link orcaModelKey}). A candidate with a reason is
+   * excluded as `not_listed` with that reason. Omit to skip the check.
+   */
+  orcaUnlisted?: ReadonlyMap<string, string>;
 };
 
 /**
@@ -154,6 +160,7 @@ export function selectModel(
     ),
   );
   const discovery = options.discovery;
+  const orcaUnlisted = options.orcaUnlisted;
 
   const expanded = quota.providers.some((provider) => provider.accountKey);
   const providers = expanded
@@ -176,6 +183,7 @@ export function selectModel(
     effortPolicy,
     targetEffort,
     discovery: discovery !== undefined,
+    orcaModels: orcaUnlisted !== undefined,
   };
 
   // Stage 1: Capability candidate set expanded across provider lanes.
@@ -183,6 +191,7 @@ export function selectModel(
     candidate: CapabilityModelRecord;
     gateScope?: EffectiveAvailability;
     launchCause?: SelectExcludedCause;
+    launchReason?: string;
   }[] = providers.flatMap((provider) =>
     resolvedModels
       .filter((entry) => {
@@ -216,35 +225,44 @@ export function selectModel(
         ) {
           candidate.effort = modelRecommended;
         }
+        const orcaReason = orcaUnlisted?.get(`${entry.provider}\0${entry.id}`);
         const launchCause: SelectExcludedCause | undefined = rejected.has(
           `${entry.provider}\0${entry.id}`,
         )
           ? "rejected"
-          : offered !== undefined && !offered.has(entry.id)
-            ? "not_offered"
-            : undefined;
+          : orcaReason !== undefined
+            ? "not_listed"
+            : offered !== undefined && !offered.has(entry.id)
+              ? "not_offered"
+              : undefined;
         const gateScope = candidate.effective ?? accountScope(provider);
         return {
           candidate,
           ...(gateScope ? { gateScope } : {}),
           ...(launchCause ? { launchCause } : {}),
+          ...(launchCause === "not_listed" && orcaReason !== undefined
+            ? { launchReason: orcaReason }
+            : {}),
         };
       }),
   );
 
   // Stage 2: Health & completion-risk gate.
-  const withCause = gated.map(({ candidate, gateScope, launchCause }) => ({
-    candidate,
-    healthCause:
-      launchCause ??
-      completionRiskCause(
-        candidate.state,
-        gateScope,
-        minRunwaySeconds,
-        minPercentRemaining,
-        allowStale,
-      ),
-  }));
+  const withCause = gated.map(
+    ({ candidate, gateScope, launchCause, launchReason }) => ({
+      candidate,
+      launchReason,
+      healthCause:
+        launchCause ??
+        completionRiskCause(
+          candidate.state,
+          gateScope,
+          minRunwaySeconds,
+          minPercentRemaining,
+          allowStale,
+        ),
+    }),
+  );
   const stage2Survivors = withCause
     .filter(({ healthCause }) => healthCause === undefined)
     .map(({ candidate }) => candidate);
@@ -290,7 +308,7 @@ export function selectModel(
 
   const tierRelaxed = allowDowngrade && primarySurvivors.length === 0;
   const excluded: SelectExcludedCandidate[] = [];
-  for (const { candidate, healthCause } of withCause) {
+  for (const { candidate, healthCause, launchReason } of withCause) {
     const cause: SelectExcludedCause | undefined =
       !meetsTier(candidate.tier, options.minTier) && !tierRelaxed
         ? "below_tier"
@@ -303,6 +321,9 @@ export function selectModel(
         : {}),
       id: candidate.id,
       cause,
+      ...(cause === "not_listed" && launchReason !== undefined
+        ? { reason: launchReason }
+        : {}),
     });
   }
   if (options.unprobedScope) {

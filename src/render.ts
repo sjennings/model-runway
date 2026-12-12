@@ -865,7 +865,27 @@ export function renderSelectToon(
           ...(withAccount ? { accountKey: row.accountKey ?? NONE } : {}),
           id: row.id,
           cause: row.cause,
+          ...(row.reason !== undefined ? { reason: row.reason } : {}),
         })),
+      }),
+    );
+  }
+
+  if (response.orcaModels) {
+    const report = response.orcaModels;
+    blocks.push(
+      encode({
+        orcaAgents: report.agents.map((agent) => ({
+          agent: agent.agent,
+          listed: agent.listed ?? UNKNOWN,
+          ...(agent.error !== undefined ? { error: agent.error } : {}),
+        })),
+        orcaSkipped: report.skipped.map((row) => ({
+          provider: row.provider,
+          id: row.id,
+          reason: row.reason,
+        })),
+        orcaNotes: report.notes,
       }),
     );
   }
@@ -935,6 +955,11 @@ function selectRemedyHints(response: SelectResponse): string[] {
   if (causes.has("not_offered")) {
     hints.push(
       "A not_offered model is missing from its agent CLI's cached model list; add a model override in config.json, or pass --no-discovery",
+    );
+  }
+  if (causes.has("not_listed")) {
+    hints.push(
+      "A not_listed model is not listed by the Orca agent that would launch it; add an `orcaModels` mapping in config.json, or set `orcaModels.enabled` to false",
     );
   }
   if (causes.has("stale") && !response.query.allowStale) {

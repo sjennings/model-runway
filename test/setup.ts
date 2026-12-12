@@ -71,3 +71,7 @@ delete process.env.OPENCODE_DB;
 // system-theme request that would read the developer's appearance settings.
 delete process.env.MODEL_RUNWAY_THEME;
 process.env.MODEL_RUNWAY_DISCOVERY = "0";
+// No test may query the developer's real Orca: the Orca launch-agent
+// model-list check is on by default, so the suite opts out here and the tests
+// that exercise it delete this variable and inject their own query.
+process.env.MODEL_RUNWAY_ORCA_MODELS = "0";

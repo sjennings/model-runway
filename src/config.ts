@@ -9,6 +9,11 @@ import { isEffortPolicy, parseEffort, type Effort } from "./effort.js";
 import { CliError } from "./errors.js";
 import { expandHome, userConfigFilePath } from "./lib/user-config.js";
 import {
+  defaultOrcaModelsSettings,
+  resolveOrcaModelsSettings,
+  type OrcaModelsSettings,
+} from "./orca-models.js";
+import {
   validateProviderCapabilitiesManifest,
   type ProviderCapabilitiesManifest,
 } from "./providers/manifest.js";
@@ -78,6 +83,8 @@ export type UserCapabilitiesConfig = {
 export type ModelRunwayConfig = {
   selection: SelectionConfig;
   capabilities: UserCapabilitiesConfig;
+  /** The Orca launch-agent model-list check (`orcaModels` in `config.json`). */
+  orcaModels: OrcaModelsSettings;
 };
 
 /**
@@ -124,6 +131,7 @@ export function loadModelRunwayConfig(
   return {
     selection: validateSelectionConfig(parsed.selection, resolved),
     capabilities: validateCapabilitiesConfig(parsed.capabilities, resolved),
+    orcaModels: resolveOrcaModelsSettings(parsed.orcaModels, resolved),
   };
 }
 
@@ -134,6 +142,7 @@ export function defaultModelRunwayConfig(): ModelRunwayConfig {
       spendPriorityBands: { ...DEFAULT_SELECTION_CONFIG.spendPriorityBands },
     },
     capabilities: {},
+    orcaModels: defaultOrcaModelsSettings(),
   };
 }
 

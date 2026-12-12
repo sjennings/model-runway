@@ -66,6 +66,7 @@ model-runway select --capability software_eng --tier A --max-age 5m --json
 - **Effort.** Each pick carries an `effort`: under the default `balanced` policy, `select` honors any per-axis or default effort recommendation published in `capabilities.md` (falling back to the tier-to-effort policy), snapped to what the model accepts. `null` means the model takes no effort setting. Pass `--effort <level>` for a fixed target or `--effort-policy <efficient|balanced|quality>`.
 - **Launch refusals.** When an agent CLI refuses a model (unknown id, or not on the account), record it with `reject`. `select` then excludes that model with cause `rejected` for 24 hours (change this with `--for`).
 - **Model discovery.** `select` reads the model lists that Codex, Claude Code, and grok cache on disk. A model that its CLI does not list is excluded with cause `not_offered`, and its listed efforts are used when `config.json` gives none. When a CLI has not written its cache, nothing is excluded for that provider. Pass `--no-discovery` to skip the check.
+- **Orca launch check.** When `orca` is installed, `select` asks `orca agent models --agent <agent> --json` (once per agent per run) whether the agent that would launch each model lists it, using the same provider-to-agent and model-id mapping as orca-dispatch. An unlisted model is excluded with cause `not_listed` and the reason `Orca's <agent> does not list model <id>`; the `orcaModels` block of the response lists the agents queried, skips and fail-open notes. If `orca` is missing, slow (10s default) or unparsable, nothing is skipped. Turn it off with `{"orcaModels": {"enabled": false}}` in `config.json` (mapping keys: `providerAgents`, `piPrefix`, `piModelMap`, `agyModelMap`, `kimiNativeFallback`, `unlistedModelsAllowed`, `timeoutSeconds`, `orca`) or `MODEL_RUNWAY_ORCA_MODELS=0`. Providers with no known agent (deepseek, grok, ...) and agents started without `--model` (kimi's native agent, mimo-code) are not checked.
 
 ```sh
 # Pick a model for task-42 and hold quota for it
@@ -167,6 +168,7 @@ See [docs/PROVIDERS.md](docs/PROVIDERS.md) for examples and the full manifest sc
 | `MODEL_RUNWAY_SNAPSHOT`            | Cache-format JSON snapshot file for offline testing                      |
 | `MODEL_RUNWAY_CODEX_BINARY`        | Override path to the `codex` binary                                      |
 | `MODEL_RUNWAY_DISCOVERY`           | Set `0` to stop `select` from reading agent CLIs' cached model lists     |
+| `MODEL_RUNWAY_ORCA_MODELS`         | Set `0` to stop `select` from asking Orca which models its agents list   |
 
 ## Development
 
