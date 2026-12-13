@@ -653,9 +653,9 @@ export type SelectReason =
   | "no_eligible_model";
 
 /**
- * Why a Stage 1 candidate did not reach Stage 3, in precedence order: the
- * tier requirement, then launch checks (`rejected` / `not_offered`), then the
- * provider state, exhaustion, runway, and reserve.
+ * Why a candidate was excluded. The tier requirement takes precedence,
+ * followed by launch checks, provider state, exhaustion, runway, reserve,
+ * and finally shared-scope deduplication.
  */
 export type SelectExcludedCause =
   | "below_tier"
@@ -669,7 +669,8 @@ export type SelectExcludedCause =
   | "below_reserve"
   | "rejected"
   | "not_offered"
-  | "not_listed";
+  | "not_listed"
+  | "shared_scope";
 
 export type SelectExcludedCandidate = {
   provider: ProviderId;
@@ -677,7 +678,7 @@ export type SelectExcludedCandidate = {
   accountKey?: string;
   id: string;
   cause: SelectExcludedCause;
-  /** Why the model was skipped; present on `not_listed` rows. */
+  /** Details for `not_listed` and `shared_scope` exclusions. */
   reason?: string;
 };
 
@@ -710,7 +711,7 @@ export type SelectResponse = {
   pool: CapabilityModelRecord[];
   fallbacks: CapabilityModelRecord[];
   /**
-   * Candidates removed before deduplication, one row each with its first
+   * Candidates removed by gating or deduplication, one row each with its first
    * cause. Present when `selected` is `null` or `--full` is requested.
    */
   excluded?: SelectExcludedCandidate[];

@@ -58,6 +58,8 @@ model-runway select --capability software_eng --tier A --max-age 5m --json
 
 `model-runway select` fetches and caches [Prime Radiant's `capabilities.md`](https://primeradiant.com/model-capabilities/capabilities.md), filters out unhealthy or stale lanes and models below `--tier` / `--min-tier`, deduplicates models sharing a quota scope by cost, bands candidates by runway and spend priority, and returns the winning model plus ordered fallbacks.
 
+Pass `--full` to see `excluded` in JSON or terminal output. Models dropped during shared-scope deduplication have cause `shared_scope` and a `reason` naming the model kept for that scope. This also covers models dropped from the downgrade fallback list. When no model is selected, `excluded` is shown automatically.
+
 ### Dispatching Parallel Workers
 
 `select` has four features for dispatchers that start several agents at once:

@@ -236,6 +236,8 @@ Controls how `model-runway` derives effective headroom, pace, and runway:
 - `"per_window"`: Each window ID defines an independent scope.
 - `"credits_only"` / `"unknown"`: Exposes raw credits/windows without inferring an effective remaining percentage.
 
+When eligible models share an effective quota scope on the same provider and account, `select` keeps one representative. For downgrade fallbacks, an existing draw candidate takes precedence as the scope representative. The [README](../README.md#usage) describes how `select --full` reports the models dropped this way.
+
 ### Security & Safety Guardrails
 
 - Manifests are pure data — no code execution, shell commands, or `eval`.

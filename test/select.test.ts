@@ -202,6 +202,57 @@ describe("selectModel 5-stage pipeline with capabilities.md", () => {
     expect(downgraded.fallbacks.map((m) => m.id)).toContain("glm-5.4");
   });
 
+  it("reports the retained representative for each shared scope during downgrade", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-a` | $4 | overall:A(155) | sw:A",
+      "- `anthropic/claude-b` | $8 | overall:A(155) | sw:A",
+      "- `anthropic/claude-c` | $2 | overall:A(149) | sw:A",
+      "- `anthropic/claude-d` | $1 | overall:B(140) | sw:B",
+      "- `google/gemini-a` | $2 | overall:B(140) | sw:B",
+      "- `google/gemini-b` | $6 | overall:A(151) | sw:A",
+      "- `openai/gpt-a` | $4 | overall:B(145) | sw:B",
+    ]);
+    const result = selectModel(
+      quota(
+        laneWithRemaining("claude", 85, { accountKey: "work" }),
+        laneWithRemaining("agy", 85, { accountKey: "work" }),
+        laneWithRemaining("codex", 85, { accountKey: "work" }),
+      ),
+      catalog,
+      {
+        capability: "software_eng",
+        minTier: "S",
+        allowDowngrade: true,
+        full: true,
+        seed: 1,
+      },
+    );
+
+    expect(result.downgraded).toBe(true);
+    expect(result.selected?.id).toBe("claude-a");
+    expect(result.pool.map((model) => model.id)).toEqual(["claude-a"]);
+    expect(result.fallbacks.map((model) => model.id)).toEqual([
+      "gemini-b",
+      "gpt-a",
+    ]);
+    expect(result.excluded).toEqual([
+      {
+        provider: "agy",
+        accountKey: "work",
+        id: "gemini-a",
+        cause: "shared_scope",
+        reason: "Quota scope represented by gemini-b",
+      },
+      ...["claude-b", "claude-c", "claude-d"].map((id) => ({
+        provider: "claude",
+        accountKey: "work",
+        id,
+        cause: "shared_scope",
+        reason: "Quota scope represented by claude-a",
+      })),
+    ]);
+  });
+
   it("Stage 3: deduplicates models sharing a quota scope by lowest blendedPrice, then tier/score", () => {
     // Claude has claude-sonnet-5-5 ($4, S), claude-opus-5-5 ($8, S), claude-fable-5-2 ($16, S)
     // all on all_models when no model-specific windows are reported.
