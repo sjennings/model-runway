@@ -343,8 +343,6 @@ export function selectModel(
       });
     }
   }
-  excluded.sort(compareOrdinalIdentity);
-
   if (survivors.length === 0) {
     return {
       generatedAt: quota.generatedAt,
@@ -356,13 +354,14 @@ export function selectModel(
       band: null,
       pool: [],
       fallbacks: [],
-      excluded,
+      excluded: excluded.sort(compareOrdinalIdentity),
       ...(options.full ? { providers } : {}),
     };
   }
 
   // Stage 3: Shared-scope deduplication by (provider, accountKey, effective.scope).
-  const deduped = dedupeSharedScopes(survivors);
+  const primaryByScope = dedupeSharedScopes(survivors);
+  const deduped = [...primaryByScope.values()];
 
   // Stage 4: Runway tier & spendPriority banding with border pull-in.
   const { winningQuotaPool, winningBand, reason } = bandCandidates(
@@ -403,18 +402,37 @@ export function selectModel(
   const remainingEligible = deduped
     .filter((candidate) => !drawPoolSet.has(candidate))
     .sort(compareFallbackOrder);
-  const keptScopes = new Set(deduped.map(sharedScopeKey));
-  const downgradedFallbacks = dedupeSharedScopes(
+  const downgradedByScope = dedupeSharedScopes(
     downgradedRest,
     compareDowngradeScopeRepresentative,
-  )
-    .filter((candidate) => !keptScopes.has(sharedScopeKey(candidate)))
+  );
+  const downgradedFallbacks = [...downgradedByScope.values()]
+    .filter((candidate) => !primaryByScope.has(sharedScopeKey(candidate)))
     .sort(compareDowngradeFallbackOrder);
   const fallbacks = [
     ...remainingPool,
     ...remainingEligible,
     ...downgradedFallbacks,
   ];
+
+  if (options.full) {
+    for (const candidate of [...survivors, ...downgradedRest]) {
+      const key = sharedScopeKey(candidate);
+      const representative =
+        primaryByScope.get(key) ?? downgradedByScope.get(key)!;
+      if (candidate === representative) continue;
+      excluded.push({
+        provider: candidate.provider,
+        ...(candidate.accountKey !== undefined
+          ? { accountKey: candidate.accountKey }
+          : {}),
+        id: candidate.id,
+        cause: "shared_scope",
+        reason: `Quota scope represented by ${representative.id}`,
+      });
+    }
+    excluded.sort(compareOrdinalIdentity);
+  }
 
   return {
     generatedAt: quota.generatedAt,
@@ -475,7 +493,7 @@ function dedupeSharedScopes(
     left: CapabilityModelRecord,
     right: CapabilityModelRecord,
   ) => number = compareScopeRepresentative,
-): CapabilityModelRecord[] {
+): Map<string, CapabilityModelRecord> {
   const bestByScope = new Map<string, CapabilityModelRecord>();
   for (const candidate of candidates) {
     const scopeKey = sharedScopeKey(candidate);
@@ -484,7 +502,7 @@ function dedupeSharedScopes(
       bestByScope.set(scopeKey, candidate);
     }
   }
-  return [...bestByScope.values()];
+  return bestByScope;
 }
 
 function sharedScopeKey(candidate: CapabilityModelRecord): string {

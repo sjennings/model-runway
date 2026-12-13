@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseSelectFlags } from "../src/args.js";
 import { main } from "../src/cli.js";
 import { PROVIDERS } from "../src/providers/index.js";
@@ -20,6 +20,7 @@ const originalConfigHome = process.env.XDG_CONFIG_HOME;
 let tempDir: string | undefined;
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   Object.assign(PROVIDERS, originalProviders);
   if (originalCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
   else process.env.XDG_CACHE_HOME = originalCacheHome;
@@ -226,6 +227,54 @@ describe("select CLI end-to-end", () => {
     expect(toon).toContain("capability: software_eng");
     expect(toon).toContain("minTier: S");
     expect(toon).toContain("claude-sonnet-5-5");
+  });
+
+  it("reports the collapsed Gemini model in full JSON and text", async () => {
+    useSandbox();
+    vi.stubEnv("MODEL_RUNWAY_ORCA_MODELS", "0");
+    PROVIDERS.agy = stubProvider("agy", freshSurplus("agy"));
+    const args = [
+      "select",
+      "--capability",
+      "software_eng",
+      "--tier",
+      "A",
+      "--provider",
+      "agy",
+      "--capabilities",
+      FIXTURE_PATH,
+      "--seed",
+      "1",
+      "--no-discovery",
+    ];
+    const response = JSON.parse(
+      await capture([...args, "--json", "--full"]),
+    ) as SelectResponse;
+
+    expect(response.selected?.id).toBe("gemini-4-hydrogen");
+    expect(response.pool.map((model) => model.id)).toEqual([
+      "gemini-4-hydrogen",
+    ]);
+    expect(response.fallbacks).toEqual([]);
+    expect(response.reason).toBe("through_reset_surplus");
+    expect(response.band).toBe("surplus");
+    expect(response.excluded).toEqual([
+      {
+        provider: "agy",
+        id: "gemini-4-neon",
+        cause: "shared_scope",
+        reason: "Quota scope represented by gemini-4-hydrogen",
+      },
+    ]);
+
+    const text = await capture([...args, "--full"]);
+    expect(text).toMatch(
+      /^ {2}agy\s+gemini-4-neon\s+shared_scope\s+Quota scope represented by gemini-4-hydrogen$/m,
+    );
+    const compact = JSON.parse(
+      await capture([...args, "--json"]),
+    ) as SelectResponse;
+    expect(compact.excluded).toBeUndefined();
   });
 
   it("short-circuits without probing when explicit --provider has no model meeting --tier", async () => {
