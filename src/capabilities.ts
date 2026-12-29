@@ -850,9 +850,6 @@ export function availableCapabilityAxes(
   catalog: CapabilitiesCatalog,
 ): string[] {
   const axes = new Set<string>();
-  for (const axis of Object.keys(catalog.axes)) {
-    axes.add(axis);
-  }
   for (const model of catalog.models) {
     for (const axis of Object.keys(model.ratings)) {
       axes.add(axis);

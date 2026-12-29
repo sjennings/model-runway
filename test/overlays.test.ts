@@ -3,6 +3,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +12,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseModelsFlags, parseSelectFlags, parseFlags } from "../src/args.js";
 import { main } from "../src/cli.js";
 import {
+  availableCapabilityAxes,
   loadCapabilities,
+  parseCapabilitiesMarkdown,
   resolveProviderCapabilityModels,
 } from "../src/capabilities.js";
 import { modelsCommand, selectCommand } from "../src/commands.js";
@@ -909,11 +912,13 @@ describe("REQ-07, REQ-08, INV-4: measurements and overlay-only models", () => {
         { binPath: "model-runway" },
       ),
     ) as CapabilityModelsResponse;
-    const measuredRows = onSw.models.filter(
+    const modelRows = onSw.models.filter(
       (m) => m.slug === "anthropic/claude-fable-5-2",
     );
-    expect(measuredRows).toHaveLength(1);
-    expect(measuredRows[0]).toMatchObject({
+    expect(modelRows).toHaveLength(2);
+    expect("effort" in modelRows[0]!).toBe(false);
+    expect(modelRows[0]?.tier).toBe(publishedBefore.tier);
+    expect(modelRows[1]).toMatchObject({
       effort: "medium",
       tier: "B",
       score: 72,
@@ -1287,8 +1292,9 @@ describe("REQ-09: unmatched overlay entries in models --full", () => {
     const fableRows = json.models.filter(
       (m) => m.slug === "anthropic/claude-fable-5-2",
     );
-    expect(fableRows.map((r) => r.effort)).toEqual(["medium"]);
-    expect(fableRows[0]?.score).toBe(77);
+    expect(fableRows.map((r) => r.effort)).toEqual([undefined, "medium"]);
+    expect("effort" in fableRows[0]!).toBe(false);
+    expect(fableRows[1]?.score).toBe(77);
   });
 
   it("provides isEffortSupported and findUnmatchedOverlayEntries reusable helpers", async () => {
@@ -1360,8 +1366,13 @@ describe("REQ-10, INV-2, INV-3: reporting overlays and leaving sources unchanged
     const astraRows = models.models.filter(
       (m) => m.slug === "openai/gpt-6.2-astra",
     );
-    expect(astraRows.map((r) => r.effort)).toEqual(["medium", "high"]);
-    expect(astraRows.map((r) => r.score)).toEqual([86, 93]);
+    expect(astraRows.map((r) => r.effort)).toEqual([
+      undefined,
+      "medium",
+      "high",
+    ]);
+    expect("effort" in astraRows[0]!).toBe(false);
+    expect(astraRows.slice(1).map((r) => r.score)).toEqual([86, 93]);
     expect(models.overlays).toEqual([
       {
         name: "reporting-ov",
@@ -1484,5 +1495,308 @@ describe("REQ-10, INV-2, INV-3: reporting overlays and leaving sources unchanged
     expect(typeof resolveOverlayCapabilityAxis).toBe("function");
     expect(publicApi.OVERLAYS_DIR_ENV).toBe("MODEL_RUNWAY_OVERLAYS_DIR");
     expect(publicApi.OVERLAYS_ENV).toBe("MODEL_RUNWAY_OVERLAYS");
+  });
+});
+
+describe("review fixes", () => {
+  it("fix 1: availableCapabilityAxes lists only axes with published or measured ratings", () => {
+    const markdown = [
+      "# Synthetic capabilities (test-tax, updated 2027-01-01)",
+      "",
+      "## 1. Axes",
+      "",
+      "### Software engineering (`software_eng`)",
+      "- `anthropic/claude-cap-one` (S 150)",
+      "",
+      "### Unmeasured heading (`unmeasured_heading_axis`)",
+      "No model is rated on this axis in the document.",
+      "",
+      "## 3. Models",
+      "- `anthropic/claude-cap-one` | $4 | eff:high | overall:S(150) | sw:S",
+      "",
+    ].join("\n");
+    const catalog = parseCapabilitiesMarkdown(markdown, "synthetic.md");
+    expect(catalog.axes).toHaveProperty("unmeasured_heading_axis");
+    expect(availableCapabilityAxes(catalog)).toEqual([
+      "global",
+      "software_eng",
+    ]);
+
+    const withMeasured = {
+      ...catalog,
+      models: catalog.models.map((model) => ({
+        ...model,
+        effortRatings: {
+          high: {
+            measured_only_axis: {
+              tier: "A" as const,
+              provisional: false,
+              score: 80,
+            },
+          },
+        },
+      })),
+    };
+    expect(availableCapabilityAxes(withMeasured)).toEqual([
+      "global",
+      "measured_only_axis",
+      "software_eng",
+    ]);
+  });
+
+  it("fix 2: models shows published row first then measured rows and applies --tier to each row on its own", async () => {
+    const root = useSandbox();
+    const overlayPath = join(root, "effort-rows.json");
+    writeJson(
+      overlayPath,
+      overlayDoc([
+        entry("anthropic/claude-fable-5-2", "medium", {
+          software_eng: { tier: "B", score: 72 },
+        }),
+        entry("anthropic/claude-fable-5-2", "high", {
+          software_eng: { tier: "A", score: 91 },
+        }),
+      ]),
+    );
+    stubCapabilityProviders();
+    const runModels = async (extra: string[] = []) =>
+      JSON.parse(
+        await modelsCommand(
+          [
+            "--capability",
+            "software_eng",
+            "--capabilities",
+            FIXTURE_PATH,
+            "--overlay",
+            overlayPath,
+            "--json",
+            ...extra,
+          ],
+          { binPath: "model-runway" },
+        ),
+      ) as CapabilityModelsResponse;
+
+    const all = (await runModels()).models.filter(
+      (row) => row.slug === "anthropic/claude-fable-5-2",
+    );
+    expect(all).toHaveLength(3);
+    expect("effort" in all[0]!).toBe(false);
+    expect(all[0]).toMatchObject({ tier: "S" });
+    expect(all.slice(1).map((r) => [r.effort, r.tier, r.score])).toEqual([
+      ["medium", "B", 72],
+      ["high", "A", 91],
+    ]);
+
+    const tierS = (await runModels(["--tier", "S"])).models.filter(
+      (row) => row.slug === "anthropic/claude-fable-5-2",
+    );
+    expect(tierS).toHaveLength(1);
+    expect("effort" in tierS[0]!).toBe(false);
+    expect(tierS[0]?.tier).toBe("S");
+
+    const tierA = (await runModels(["--tier", "A"])).models.filter(
+      (row) => row.slug === "anthropic/claude-fable-5-2",
+    );
+    expect(tierA.map((r) => r.effort)).toEqual([undefined, "high"]);
+
+    const tierB = (await runModels(["--tier", "B"])).models.filter(
+      (row) => row.slug === "anthropic/claude-fable-5-2",
+    );
+    expect(tierB).toHaveLength(3);
+    expect(tierB[0] && "effort" in tierB[0]).toBe(false);
+  });
+
+  it("fix 3: rejects short codes that equal another axis name in validateOverlay", async () => {
+    const file = join(sandboxRootDir(), "short-axis.json");
+    for (const name of ["architecture", "global", "software_eng"]) {
+      const doc = overlayDoc(
+        [
+          entry("anthropic/claude-fable-5-2", "high", {
+            game_x: { tier: "A", score: 80 },
+          }),
+        ],
+        { axes: { game_x: { shortCode: name } } },
+      );
+      let error: unknown;
+      try {
+        validateOverlay(doc, file);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, `shortCode ${name} should be rejected`).toBeDefined();
+      expect((error as { code?: string }).code).toBe("VALIDATION_ERROR");
+      expect((error as Error).message).toContain(file);
+      expect((error as Error).message).toContain("shortCode");
+    }
+
+    // Collides with an axis rated in another entry of the same file.
+    expect(() =>
+      validateOverlay(
+        overlayDoc(
+          [
+            entry("anthropic/claude-fable-5-2", "high", {
+              other_axis: { tier: "B", score: 70 },
+            }),
+            entry("anthropic/claude-fable-5-2", "medium", {
+              game_x: { tier: "A", score: 80 },
+            }),
+          ],
+          { axes: { game_x: { shortCode: "other_axis" } } },
+        ),
+        file,
+      ),
+    ).toThrow(/shortCode/);
+  });
+
+  it("fix 3: rejects overlay cross-file and catalog axis-name short code collisions in any load order", async () => {
+    const root = sandboxRootDir();
+    const a = join(root, "a-short.json");
+    const b = join(root, "b-axis.json");
+    writeJson(
+      a,
+      overlayDoc([], {
+        name: "a-overlay",
+        axes: { game_x: { shortCode: "shared_target" } },
+      }),
+    );
+    writeJson(
+      b,
+      overlayDoc([
+        entry("anthropic/claude-fable-5-2", "high", {
+          shared_target: { tier: "A", score: 85 },
+        }),
+      ]),
+    );
+    for (const order of [
+      [a, b],
+      [b, a],
+    ]) {
+      let error: unknown;
+      try {
+        loadOverlays({ overlayFiles: order });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, `order ${order.join(",")} should fail`).toBeDefined();
+      expect((error as { code?: string }).code).toBe("VALIDATION_ERROR");
+      expect((error as Error).message).toContain(a);
+      expect((error as Error).message).toContain("shortCode");
+    }
+
+    // Non-built-in axis name present only in the loaded catalog.
+    const capsPath = join(root, "caps.md");
+    writeFileSync(
+      capsPath,
+      [
+        "# Synthetic (t, updated 2027-01-01)",
+        "## 1. Axes",
+        "### Custom catalog axis (`catalog_only_axis`)",
+        "- `anthropic/claude-cap-one` (A 80)",
+        "## 3. Models",
+        "- `anthropic/claude-cap-one` | $4 | eff:high | overall:S(150) | sw:S catalog_only_axis:A",
+        "",
+      ].join("\n"),
+    );
+    stubCapabilityProviders();
+    const shadowOverlay = join(root, "shadow-catalog.json");
+    writeJson(
+      shadowOverlay,
+      overlayDoc([], {
+        axes: { game_x: { shortCode: "catalog_only_axis" } },
+      }),
+    );
+    await expectValidationError(
+      () =>
+        modelsCommand(
+          [
+            "--capability",
+            "architecture",
+            "--capabilities",
+            capsPath,
+            "--overlay",
+            shadowOverlay,
+          ],
+          undefined,
+        ),
+      shadowOverlay,
+      "shortCode",
+    );
+
+    // Reverse load order through mergeOverlaysIntoCatalog as well.
+    const catalog = await loadCapabilities({ source: capsPath });
+    const loaded = loadOverlays({ overlayFiles: [shadowOverlay] });
+    expect(() => mergeOverlaysIntoCatalog(catalog, loaded)).toThrow(
+      /catalog_only_axis/,
+    );
+  });
+
+  it("fix 4: validateOverlay rejects non-lab/model slugs and effort-suffixed slugs naming the field", () => {
+    const file = "/tmp/slug-check.json";
+    for (const slug of [
+      "noslash",
+      "/no-lab",
+      "empty/",
+      "a/b/c",
+      "openai/gpt-x:medium",
+      "openai/gpt-x:high",
+      "openai/gpt-x:MAX",
+      "openai/gpt-x:extra-high",
+    ]) {
+      let error: unknown;
+      try {
+        validateOverlay(
+          overlayDoc([
+            entry(slug, "high", { software_eng: { tier: "A", score: 80 } }),
+          ]),
+          file,
+        );
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, `slug ${slug} should be rejected`).toBeDefined();
+      expect((error as { code?: string }).code).toBe("VALIDATION_ERROR");
+      expect((error as Error).message).toContain("entries[0].slug");
+      expect((error as Error).message).toContain(file);
+    }
+
+    // Colon suffixes that are not effort names remain allowed.
+    const ok = validateOverlay(
+      overlayDoc([
+        entry("openai/gpt-x:free", "high", {
+          software_eng: { tier: "A", score: 80 },
+        }),
+      ]),
+      file,
+    );
+    expect(ok.entries[0]?.slug).toBe("openai/gpt-x:free");
+  });
+
+  it("fix 5: overlay directory loads symlinked .json files and reports broken symlinks as unreadable files", async () => {
+    const root = useSandbox();
+    const dir = process.env[OVERLAYS_DIR_ENV]!;
+    mkdirSync(dir, { recursive: true });
+    const realFile = join(root, "real-linked.json");
+    writeJson(
+      realFile,
+      overlayDoc(
+        [
+          entry("anthropic/claude-fable-5-2", "high", {
+            software_eng: { tier: "B", score: 74 },
+          }),
+        ],
+        { name: "via-symlink", source: "symlink-src" },
+      ),
+    );
+    symlinkSync(realFile, join(dir, "linked.json"));
+
+    const loaded = loadOverlays();
+    expect(loaded.summaries.map((s) => s.name)).toEqual(["via-symlink"]);
+
+    symlinkSync(join(root, "missing-target.json"), join(dir, "broken.json"));
+    await expectValidationError(
+      () => modelsCommand(["--capabilities", FIXTURE_PATH], undefined),
+      "broken.json",
+      "Failed to read overlay file",
+    );
   });
 });

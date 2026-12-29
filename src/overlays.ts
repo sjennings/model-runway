@@ -77,6 +77,8 @@ export type LoadedOverlays = {
   axes: Record<string, OverlayAxisMetadata>;
   /** Overlay short codes (lowercase) mapped to canonical axis IDs. */
   shortCodes: Record<string, string>;
+  /** Declaring file and axis for each overlay short code (internal checks). */
+  shortCodeOrigin: Record<string, { file: string; axis: string }>;
   /** Merged per-`(slug, effort)` entries, sorted by slug then effort ladder. */
   entries: MergedOverlayEntry[];
   /** Name, source and date of each loaded overlay for reporting. */
@@ -224,6 +226,7 @@ export function validateOverlay(
       fileLabel,
       `${baseField}.slug`,
     );
+    assertCanonicalSlug(slug, fileLabel, `${baseField}.slug`);
     const effort =
       typeof rawEntry.effort === "string"
         ? parseEffort(rawEntry.effort)
@@ -355,6 +358,24 @@ export function validateOverlay(
     });
   });
 
+  const documentAxes = new Set<string>();
+  for (const axis of Object.keys(axes ?? {})) documentAxes.add(axis);
+  for (const item of entries) {
+    for (const axis of Object.keys(item.ratings)) documentAxes.add(axis);
+    for (const axis of Object.keys(item.axisAverageTaskCost ?? {}))
+      documentAxes.add(axis);
+  }
+  for (const [axisId, meta] of Object.entries(axes ?? {})) {
+    if (meta.shortCode) {
+      assertShortCodeNotAxisName(
+        fileLabel,
+        axisId,
+        meta.shortCode,
+        documentAxes,
+      );
+    }
+  }
+
   return {
     schemaVersion: 1,
     name,
@@ -405,6 +426,19 @@ export function loadOverlays(
   // Merged axis metadata and cross-file short code ownership.
   const axes: Record<string, OverlayAxisMetadata> = {};
   const shortCodeOwners = new Map<string, string>();
+  const shortCodeOrigin: Record<string, { file: string; axis: string }> = {};
+  const allOverlayAxes = new Set<string>();
+  for (const { overlay } of files) {
+    for (const axis of Object.keys(overlay.axes ?? {})) {
+      allOverlayAxes.add(axis);
+    }
+    for (const item of overlay.entries) {
+      for (const axis of Object.keys(item.ratings)) allOverlayAxes.add(axis);
+      for (const axis of Object.keys(item.axisAverageTaskCost ?? {})) {
+        allOverlayAxes.add(axis);
+      }
+    }
+  }
   for (const { path, overlay } of files) {
     if (!overlay.axes) continue;
     for (const [axis, meta] of Object.entries(overlay.axes)) {
@@ -417,7 +451,9 @@ export function loadOverlays(
             `short code "${meta.shortCode}" is already used by axis "${owner}"`,
           );
         }
+        assertShortCodeNotAxisName(path, axis, meta.shortCode, allOverlayAxes);
         shortCodeOwners.set(meta.shortCode, axis);
+        shortCodeOrigin[meta.shortCode] = { file: path, axis };
       }
       const merged: OverlayAxisMetadata = { ...axes[axis], ...meta };
       axes[axis] = merged;
@@ -514,6 +550,7 @@ export function loadOverlays(
     files,
     axes,
     shortCodes,
+    shortCodeOrigin,
     entries,
     summaries: files.map(({ overlay }) => ({
       name: overlay.name,
@@ -533,6 +570,21 @@ export function mergeOverlaysIntoCatalog(
   catalog: CapabilitiesCatalog,
   loaded: LoadedOverlays,
 ): CapabilitiesCatalog {
+  const catalogAxisNames = new Set<string>(Object.keys(catalog.axes));
+  for (const model of catalog.models) {
+    for (const axis of Object.keys(model.ratings)) {
+      catalogAxisNames.add(axis);
+    }
+  }
+  for (const [code, origin] of Object.entries(loaded.shortCodeOrigin)) {
+    assertShortCodeNotAxisName(
+      origin.file,
+      origin.axis,
+      code,
+      catalogAxisNames,
+    );
+  }
+
   if (loaded.entries.length === 0 && Object.keys(loaded.axes).length === 0) {
     return catalog;
   }
@@ -715,15 +767,16 @@ function emptyLoadedOverlays(): LoadedOverlays {
     files: [],
     axes: {},
     shortCodes: {},
+    shortCodeOrigin: {},
     entries: [],
     summaries: [],
   };
 }
 
 function directoryOverlayPaths(directory: string): string[] {
-  let entries;
+  let names: string[];
   try {
-    entries = readdirSync(directory, { withFileTypes: true });
+    names = readdirSync(directory);
   } catch (error) {
     if (errorCode(error) === "ENOENT") return [];
     const detail = error instanceof Error ? error.message : String(error);
@@ -735,16 +788,72 @@ function directoryOverlayPaths(directory: string): string[] {
       ],
     );
   }
-  return entries
-    .filter(
-      (entry) =>
-        entry.isFile() &&
-        entry.name.endsWith(".json") &&
-        !entry.name.startsWith("."),
-    )
-    .map((entry) => entry.name)
+  return names
+    .filter((name) => name.endsWith(".json") && !name.startsWith("."))
     .sort()
     .map((name) => join(directory, name));
+}
+
+const BUILTIN_AXIS_NAMES: ReadonlySet<string> = new Set(
+  Object.values(AXIS_SHORT_TO_CANONICAL),
+);
+
+function assertShortCodeNotAxisName(
+  fileLabel: string,
+  axisId: string,
+  shortCode: string,
+  otherAxisNames: Iterable<string>,
+): void {
+  if (shortCode === axisId) return;
+  if (BUILTIN_AXIS_NAMES.has(shortCode)) {
+    throw overlayError(
+      fileLabel,
+      `axes.${axisId}.shortCode`,
+      `short code "${shortCode}" is the name of built-in axis "${shortCode}"`,
+    );
+  }
+  for (const other of otherAxisNames) {
+    if (other !== axisId && other === shortCode) {
+      throw overlayError(
+        fileLabel,
+        `axes.${axisId}.shortCode`,
+        `short code "${shortCode}" is the name of another axis "${other}"`,
+      );
+    }
+  }
+}
+
+function assertCanonicalSlug(
+  slug: string,
+  fileLabel: string,
+  field: string,
+): void {
+  const parts = slug.split("/");
+  if (
+    parts.length !== 2 ||
+    !parts[0] ||
+    !parts[1] ||
+    parts[0].trim() !== parts[0] ||
+    parts[1].trim() !== parts[1]
+  ) {
+    throw overlayError(
+      fileLabel,
+      field,
+      'must be a "lab/model" slug with no leading or trailing whitespace',
+    );
+  }
+  const modelPart = parts[1];
+  const colon = modelPart.lastIndexOf(":");
+  if (colon !== -1) {
+    const suffix = modelPart.slice(colon + 1);
+    if (parseEffort(suffix) !== undefined) {
+      throw overlayError(
+        fileLabel,
+        field,
+        `slug must not include effort suffix ":${suffix}"`,
+      );
+    }
+  }
 }
 
 function envOverlayPaths(raw: string | undefined): string[] {

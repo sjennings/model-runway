@@ -295,15 +295,14 @@ function measuredEffortMeasurements(
   capability: string,
   supportedEfforts: readonly Effort[] | undefined,
   minTier: CapabilityTier | undefined,
-): CapabilityMeasurement[] | undefined {
+): CapabilityMeasurement[] {
   const effortRatings = model.effortRatings;
-  if (!effortRatings) return undefined;
+  if (!effortRatings) return [];
   const efforts = (Object.keys(effortRatings) as Effort[]).filter(
     (effort) =>
       effortRatings[effort]?.[capability] !== undefined &&
       isEffortSupported(effort, supportedEfforts),
   );
-  if (efforts.length === 0) return undefined;
   efforts.sort(
     (left, right) => EFFORT_LADDER.indexOf(left) - EFFORT_LADDER.indexOf(right),
   );
@@ -371,14 +370,33 @@ export function createCapabilityModelsResponse(
       resolvedModels
         .filter((entry) => entry.provider === provider.provider)
         .flatMap((entry) => {
+          // Published row first (no `effort`), then one row per supported
+          // measured effort; `--tier` applies to each row independently.
+          const rows: CapabilityModelRecord[] = [];
+          const rating = entry.model.ratings[capability];
+          if (
+            rating &&
+            (options.minTier === undefined ||
+              meetsTier(rating.tier, options.minTier))
+          ) {
+            rows.push(
+              buildCapabilityModelRecord(
+                entry,
+                provider,
+                capability,
+                bands,
+                selection.costBands,
+              ),
+            );
+          }
           const measured = measuredEffortMeasurements(
             entry.model,
             capability,
             entry.efforts,
             options.minTier,
           );
-          if (measured !== undefined) {
-            return measured.map((measurement) =>
+          for (const measurement of measured) {
+            rows.push(
               buildCapabilityModelRecord(
                 entry,
                 provider,
@@ -389,23 +407,7 @@ export function createCapabilityModelsResponse(
               ),
             );
           }
-          const rating = entry.model.ratings[capability];
-          if (!rating) return [];
-          if (
-            options.minTier !== undefined &&
-            !meetsTier(rating.tier, options.minTier)
-          ) {
-            return [];
-          }
-          return [
-            buildCapabilityModelRecord(
-              entry,
-              provider,
-              capability,
-              bands,
-              selection.costBands,
-            ),
-          ];
+          return rows;
         }),
     )
     .sort(
