@@ -722,20 +722,28 @@ function prepareExistingTarget(targetPath: string): {
 }
 
 function resolveSymlinkChain(targetPath: string): string {
-  let current = targetPath;
-  const seen = new Set<string>([current]);
+  let current = resolve(targetPath);
+  const seen = new Set<string>();
   for (;;) {
-    const stat = lstatOrUndefined(current);
-    if (!stat) return current;
+    // Resolve the containing folder first so a relative link is interpreted
+    // from the real folder holding the link, never from a symlinked alias.
+    let realDir: string;
+    try {
+      realDir = realpathSync(dirname(current));
+    } catch {
+      realDir = dirname(current);
+    }
+    const candidate = join(realDir, basename(current));
+    const stat = lstatOrUndefined(candidate);
+    if (!stat) return candidate;
     if (!stat.isSymbolicLink()) {
       try {
-        return realpathSync(current);
+        return realpathSync(candidate);
       } catch {
-        return current;
+        return candidate;
       }
     }
-    const next = resolve(dirname(current), readlinkSync(current));
-    if (seen.has(next)) {
+    if (seen.has(candidate)) {
       throw new CliError(
         `Symlink loop detected for overlay target ${targetPath}`,
         "VALIDATION_ERROR",
@@ -744,8 +752,8 @@ function resolveSymlinkChain(targetPath: string): string {
         ],
       );
     }
-    seen.add(next);
-    current = next;
+    seen.add(candidate);
+    current = resolve(realDir, readlinkSync(candidate));
   }
 }
 

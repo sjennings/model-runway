@@ -1676,4 +1676,71 @@ describe("importer discovery advice, validation, permissions, and symlinks", () 
     expect(created.source).toBe("local:run-001");
     expect(created.entries).toHaveLength(1);
   });
+
+  it("resolves relative links inside a symlinked folder against the real folder for an existing target", async () => {
+    useSandbox();
+    const root = sandboxRoot!;
+    const realSub = join(root, "real", "sub");
+    const hereDir = join(root, "here");
+    mkdirSync(realSub, { recursive: true });
+    mkdirSync(hereDir, { recursive: true });
+    symlinkSync(realSub, join(hereDir, "dir"));
+
+    const realTarget = join(root, "real", "target.json");
+    writeJson(realTarget, {
+      schemaVersion: 1,
+      name: "Real target overlay",
+      source: "local:before-run",
+      entries: [],
+    });
+    symlinkSync("../target.json", join(realSub, "l.json"));
+
+    const input = writeResults(
+      root,
+      doc([result("openai/gpt-6.2-sol:high", "t1", { score: 0.93 })]),
+    );
+    const summary = await importBenchmark({
+      file: input,
+      output: join(hereDir, "dir", "l.json"),
+    });
+
+    expect(summary.file).toBe(join(hereDir, "dir", "l.json"));
+    expect(lstatSync(join(realSub, "l.json")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(hereDir, "target.json"))).toBe(false);
+    expect(readdirSync(hereDir)).toEqual(["dir"]);
+    const updated = readJson(realTarget);
+    expect(updated.name).toBe("Real target overlay");
+    expect(updated.source).toBe("local:run-001");
+    expect(updated.entries).toHaveLength(1);
+  });
+
+  it("resolves relative links inside a symlinked folder against the real folder for a missing target", async () => {
+    useSandbox();
+    const root = sandboxRoot!;
+    const realSub = join(root, "real", "sub");
+    const hereDir = join(root, "here");
+    mkdirSync(realSub, { recursive: true });
+    mkdirSync(hereDir, { recursive: true });
+    symlinkSync("../real/sub", join(hereDir, "dir"));
+
+    const realTarget = join(root, "real", "new-target.json");
+    expect(existsSync(realTarget)).toBe(false);
+    symlinkSync("../new-target.json", join(realSub, "l.json"));
+
+    const input = writeResults(
+      root,
+      doc([result("openai/gpt-6.2-sol:high", "t1", { score: 0.86 })]),
+    );
+    await importBenchmark({
+      file: input,
+      output: join(hereDir, "dir", "l.json"),
+    });
+
+    expect(lstatSync(join(realSub, "l.json")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(hereDir, "new-target.json"))).toBe(false);
+    expect(readdirSync(hereDir)).toEqual(["dir"]);
+    const created = readJson(realTarget);
+    expect(created.source).toBe("local:run-001");
+    expect(created.entries).toHaveLength(1);
+  });
 });
