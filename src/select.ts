@@ -252,33 +252,36 @@ export function selectModel(
           : (modelRecommended ?? targetEffort));
 
       const buildPublishedCandidate = (): CapabilityModelRecord => {
+        let publishedEffort: Effort | null | undefined;
+        if (supportedEfforts !== undefined) {
+          publishedEffort = snapEffort(desiredEffort, supportedEfforts);
+        } else if (
+          options.effort === undefined &&
+          !hasExplicitEffortPolicy &&
+          modelRecommended !== undefined
+        ) {
+          publishedEffort = modelRecommended;
+        }
+        let launchId = entry.id;
+        if (effortIds && effortIdsEfforts && effortIdsEfforts.length > 0) {
+          const key =
+            publishedEffort != null && effortIds[publishedEffort] !== undefined
+              ? publishedEffort
+              : (snapEffort(desiredEffort, effortIdsEfforts) ??
+                effortIdsEfforts[0]!);
+          publishedEffort = key;
+          launchId = effortIds[key]!;
+        }
         const candidate = buildCapabilityModelRecord(
           entry,
           provider,
           capability,
           bands,
           selection.costBands,
+          undefined,
+          launchId,
         );
-        if (supportedEfforts !== undefined) {
-          candidate.effort = snapEffort(desiredEffort, supportedEfforts);
-        } else if (
-          options.effort === undefined &&
-          !hasExplicitEffortPolicy &&
-          modelRecommended !== undefined
-        ) {
-          candidate.effort = modelRecommended;
-        }
-        if (effortIds && effortIdsEfforts && effortIdsEfforts.length > 0) {
-          const key =
-            candidate.effort !== undefined &&
-            candidate.effort !== null &&
-            effortIds[candidate.effort] !== undefined
-              ? candidate.effort
-              : (snapEffort(desiredEffort, effortIdsEfforts) ??
-                effortIdsEfforts[0]!);
-          candidate.effort = key;
-          candidate.id = effortIds[key]!;
-        }
+        if (publishedEffort !== undefined) candidate.effort = publishedEffort;
         return candidate;
       };
 

@@ -1815,3 +1815,215 @@ describe("review fixes", () => {
     );
   });
 });
+
+describe("overlay-rated axis with no launchable provider", () => {
+  it("models returns an empty list with unmatchedOverlays under --full, select returns no_eligible_model, and nothing probes a provider", async () => {
+    useSandbox();
+    const dir = process.env[OVERLAYS_DIR_ENV]!;
+    mkdirSync(dir, { recursive: true });
+    writeJson(join(dir, "unmapped.json"), {
+      schemaVersion: 1,
+      name: "unmapped overlay axis",
+      source: "synthetic-unmapped",
+      axes: { metadata_only_axis: { title: "Metadata only, never rated" } },
+      entries: [
+        {
+          slug: "unmappedlab/unmapped-model",
+          effort: "high",
+          ratings: { unmapped_only_axis: { tier: "A", score: 88 } },
+        },
+      ],
+    });
+
+    let probes = 0;
+    for (const key of Object.keys(PROVIDERS) as ProviderId[]) {
+      PROVIDERS[key] = {
+        id: key,
+        label: key,
+        async fetchQuota() {
+          probes += 1;
+          return freshLane(key);
+        },
+        async inspectAuth() {
+          return { provider: key, sources: [] };
+        },
+      };
+    }
+
+    const baseArgs = [
+      "--capability",
+      "unmapped_only_axis",
+      "--capabilities",
+      FIXTURE_PATH,
+    ];
+    const modelsFull = JSON.parse(
+      await modelsCommand([...baseArgs, "--full", "--json"], undefined),
+    ) as CapabilityModelsResponse & {
+      unmatchedOverlays?: Array<{ slug: string; effort: string }>;
+    };
+    expect(modelsFull.models).toEqual([]);
+    expect(modelsFull.unmatchedOverlays).toEqual([
+      expect.objectContaining({
+        slug: "unmappedlab/unmapped-model",
+        effort: "high",
+      }),
+    ]);
+
+    const modelsPlain = JSON.parse(
+      await modelsCommand([...baseArgs, "--json"], undefined),
+    ) as CapabilityModelsResponse & {
+      unmatchedOverlays?: Array<{ slug: string; effort: string }>;
+    };
+    expect(modelsPlain.models).toEqual([]);
+    expect(modelsPlain.unmatchedOverlays).toBeUndefined();
+
+    const selected = JSON.parse(
+      await selectCommand([...baseArgs, "--tier", "A", "--json"], undefined),
+    ) as SelectResponse;
+    expect(selected.selected).toBeNull();
+    expect(selected.reason).toBe("no_eligible_model");
+
+    const namedSelect = JSON.parse(
+      await selectCommand(
+        [...baseArgs, "--tier", "A", "--provider", "claude", "--json"],
+        undefined,
+      ),
+    ) as SelectResponse;
+    expect(namedSelect.selected).toBeNull();
+    expect(namedSelect.reason).toBe("no_eligible_model");
+
+    expect(probes).toBe(0);
+    expect(process.exitCode).toBeUndefined();
+
+    for (const axis of ["unrated_axis", "metadata_only_axis"]) {
+      const axisArgs = ["--capability", axis, "--capabilities", FIXTURE_PATH];
+      await expectValidationError(
+        () => modelsCommand(axisArgs, undefined),
+        "Unknown or unmapped capability",
+      );
+      await expectValidationError(
+        () => selectCommand([...axisArgs, "--tier", "A"], undefined),
+        "Unknown or unmapped capability",
+      );
+    }
+    expect(probes).toBe(0);
+  });
+});
+
+describe("reserved axis names and cost-without-rating validation", () => {
+  it("rejects Object.prototype axis names in ratings, costs, and axes", async () => {
+    const root = useSandbox();
+    const label = join(root, "reserved.json");
+    for (const axis of ["__proto__", "constructor"]) {
+      const key = JSON.stringify(axis);
+      const inRatings = JSON.parse(`{
+        "schemaVersion": 1, "name": "n", "source": "s",
+        "entries": [{ "slug": "anthropic/claude-x", "effort": "high",
+          "ratings": { ${key}: { "tier": "S", "score": 99 } } }]
+      }`);
+      await expectValidationError(
+        () => validateOverlay(inRatings, label),
+        "ratings",
+        axis,
+      );
+
+      const inCosts = JSON.parse(`{
+        "schemaVersion": 1, "name": "n", "source": "s",
+        "entries": [{ "slug": "anthropic/claude-x", "effort": "high",
+          "ratings": { "valid_axis": { "tier": "A", "score": 80 } },
+          "axisAverageTaskCost": { ${key}: 0.5 } }]
+      }`);
+      await expectValidationError(
+        () => validateOverlay(inCosts, label),
+        "axisAverageTaskCost",
+        axis,
+      );
+
+      const inAxes = JSON.parse(`{
+        "schemaVersion": 1, "name": "n", "source": "s",
+        "axes": { ${key}: { "title": "Reserved" } },
+        "entries": []
+      }`);
+      await expectValidationError(
+        () => validateOverlay(inAxes, label),
+        "axes",
+        axis,
+      );
+    }
+
+    const dir = process.env[OVERLAYS_DIR_ENV]!;
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "proto-rating.json");
+    writeFileSync(
+      file,
+      `{"schemaVersion":1,"name":"n","source":"s","entries":[{"slug":"anthropic/claude-x","effort":"high","ratings":{"__proto__":{"tier":"S","score":99}}}]}`,
+      "utf8",
+    );
+    await expectValidationError(
+      () => loadOverlays({ environment: process.env }),
+      file,
+      "__proto__",
+    );
+  });
+
+  it("rejects a task cost for an axis the same entry does not rate", async () => {
+    await expectValidationError(
+      () =>
+        validateOverlay(
+          overlayDoc([
+            entry(
+              "anthropic/claude-x",
+              "high",
+              { software_eng: { tier: "A", score: 80 } },
+              { other_axis: 0.1 },
+            ),
+          ]),
+          "<overlay>",
+        ),
+      "axisAverageTaskCost",
+      "other_axis",
+    );
+
+    await expectValidationError(
+      () =>
+        validateOverlay(
+          overlayDoc([
+            entry("anthropic/claude-x", "high", {}, { software_eng: 0.2 }),
+          ]),
+          "<overlay>",
+        ),
+      "axisAverageTaskCost",
+      "software_eng",
+    );
+
+    useSandbox();
+    const dir = process.env[OVERLAYS_DIR_ENV]!;
+    mkdirSync(dir, { recursive: true });
+    writeJson(
+      join(dir, "1-rate.json"),
+      overlayDoc([
+        entry("anthropic/claude-x", "high", {
+          cross_file_axis: { tier: "S", score: 95 },
+        }),
+      ]),
+    );
+    writeJson(join(dir, "2-cost.json"), {
+      schemaVersion: 1,
+      name: "cost only",
+      source: "synthetic-cost",
+      entries: [
+        {
+          slug: "anthropic/claude-x",
+          effort: "high",
+          ratings: {},
+          axisAverageTaskCost: { cross_file_axis: 0.01 },
+        },
+      ],
+    });
+    await expectValidationError(
+      () => loadOverlays({ environment: process.env }),
+      "2-cost.json",
+      "axisAverageTaskCost",
+    );
+  });
+});

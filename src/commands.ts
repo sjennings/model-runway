@@ -366,7 +366,7 @@ async function loadQuota(
 /**
  * Load `capabilities.md`, user config, and manifest-resolved models for a
  * capability command (`models` and `select`), failing loudly when no mapped
- * model is rated on `capability`.
+ * model is rated on `capability` unless a loaded overlay rates `capability`.
  */
 async function loadCapabilityContext(
   capabilitiesFlag: string | undefined,
@@ -418,7 +418,10 @@ async function loadCapabilityContext(
     capability,
     manifests,
   );
-  if (allCapabilityProviders.length === 0) {
+  const overlayRatesAxis = loadedOverlays.entries.some((item) =>
+    Object.hasOwn(item.ratings, capability),
+  );
+  if (allCapabilityProviders.length === 0 && !overlayRatesAxis) {
     const available = availableCapabilityAxes(catalog);
     for (const code of Object.keys(loadedOverlays.shortCodes).sort()) {
       if (!available.includes(code)) available.push(code);
@@ -512,7 +515,9 @@ export async function modelsCommand(
   );
 
   let targetProviders: ProviderId[];
-  if (flags.namedProviders) {
+  if (allCapabilityProviders.length === 0) {
+    targetProviders = [];
+  } else if (flags.namedProviders) {
     targetProviders = intersectProviders(
       flags.providers,
       allCapabilityProviders,
@@ -528,7 +533,10 @@ export async function modelsCommand(
     targetProviders = allCapabilityProviders;
   }
 
-  const quota = await fetchCapabilityQuota(flags, targetProviders);
+  const quota =
+    targetProviders.length === 0
+      ? { generatedAt: nowIso(), schemaVersion: 5 as const, providers: [] }
+      : await fetchCapabilityQuota(flags, targetProviders);
   const response = createCapabilityModelsResponse(quota, catalog, {
     capability,
     ...(flags.minTier !== undefined ? { minTier: flags.minTier } : {}),
@@ -542,7 +550,9 @@ export async function modelsCommand(
     overlayEntries: loadedOverlays.entries,
   });
 
-  if (quota.providers.every(isFailed)) process.exitCode = 1;
+  if (targetProviders.length > 0 && quota.providers.every(isFailed)) {
+    process.exitCode = 1;
+  }
   return flags.json
     ? JSON.stringify(response, null, 2)
     : renderCapabilityModelsToon(response, binPath, flags.full);
@@ -574,7 +584,9 @@ export async function selectCommand(
       );
 
   let targetProviders: ProviderId[];
-  if (flags.namedProviders) {
+  if (allCapabilityProviders.length === 0) {
+    targetProviders = [];
+  } else if (flags.namedProviders) {
     targetProviders = intersectProviders(flags.providers, eligibleProviders);
     if (targetProviders.length === 0) {
       if (

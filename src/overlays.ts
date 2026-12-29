@@ -334,6 +334,16 @@ export function validateOverlay(
       }
     }
 
+    for (const axis of Object.keys(axisAverageTaskCost ?? {})) {
+      if (!Object.hasOwn(ratings, axis)) {
+        throw overlayError(
+          fileLabel,
+          `${baseField}.axisAverageTaskCost.${axis}`,
+          `task cost requires a rating for axis "${axis}" in the same entry`,
+        );
+      }
+    }
+
     const touchedAxes = new Set([
       ...Object.keys(ratings),
       ...Object.keys(axisAverageTaskCost ?? {}),
@@ -773,6 +783,14 @@ function emptyLoadedOverlays(): LoadedOverlays {
   };
 }
 
+/**
+ * Whether a directory entry name is picked up by overlay directory discovery
+ * (non-hidden `*.json` filenames). Shared with `import-benchmark` advice.
+ */
+export function isOverlayFileName(name: string): boolean {
+  return name.endsWith(".json") && !name.startsWith(".");
+}
+
 function directoryOverlayPaths(directory: string): string[] {
   let names: string[];
   try {
@@ -789,7 +807,7 @@ function directoryOverlayPaths(directory: string): string[] {
     );
   }
   return names
-    .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+    .filter(isOverlayFileName)
     .sort()
     .map((name) => join(directory, name));
 }
@@ -920,7 +938,18 @@ function normalizeAxisKey(
       "axis name must be a non-empty string",
     );
   }
-  return normalizeCapabilityAxis(raw);
+  const axis = normalizeCapabilityAxis(raw);
+  if (
+    Object.hasOwn(Object.prototype, axis) ||
+    Object.hasOwn(Object.prototype, raw.trim())
+  ) {
+    throw overlayError(
+      fileLabel,
+      field,
+      `axis name "${axis}" is a reserved object property name`,
+    );
+  }
+  return axis;
 }
 
 function requireNonEmptyString(

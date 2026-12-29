@@ -194,8 +194,8 @@ export function classifyQuotaBand(
 /**
  * Join a resolved capability model entry to a provider lane's effective
  * availability in order:
- * explicit `scope` -> `windowIds` -> auto `model:<id>` match -> account scope
- * (`all_models` or `all_products`).
+ * explicit `scope` -> `windowIds` -> auto `model:<launch id>` match -> auto
+ * `model:<base id>` match -> account scope (`all_models` or `all_products`).
  *
  * When `entry.explicitJoin` is true (a user override asserted a specific
  * `scope` or `windowIds`), an unmatched join returns `undefined` rather than
@@ -204,6 +204,7 @@ export function classifyQuotaBand(
 export function resolveModelAvailability(
   entry: ResolvedCapabilityModel,
   provider: ProviderQuota,
+  launchId?: string,
 ): EffectiveAvailability | undefined {
   const availability = provider.quotaSemantics?.effectiveAvailability ?? [];
   if (availability.length === 0) return undefined;
@@ -220,8 +221,17 @@ export function resolveModelAvailability(
 
   if (entry.explicitJoin) return undefined;
 
-  const autoModelScope = matchScope(availability, `model:${entry.id}`);
-  if (autoModelScope) return autoModelScope;
+  const effectiveLaunchId = launchId ?? entry.id;
+  const launchModelScope = matchScope(
+    availability,
+    `model:${effectiveLaunchId}`,
+  );
+  if (launchModelScope) return launchModelScope;
+
+  if (effectiveLaunchId !== entry.id) {
+    const baseModelScope = matchScope(availability, `model:${entry.id}`);
+    if (baseModelScope) return baseModelScope;
+  }
 
   return accountScope(provider);
 }
@@ -260,7 +270,14 @@ function unmatchedModelWindowIds(
   const knownScopes = new Set<string>();
   for (const entry of resolvedModels) {
     if (entry.provider !== provider.provider) continue;
-    knownScopes.add(`model:${entry.id.toLowerCase()}`);
+    knownScopes.add(normalizedModelScope(`model:${entry.id}`).toLowerCase());
+    for (const launchId of Object.values(entry.effortIds ?? {})) {
+      if (launchId !== undefined) {
+        knownScopes.add(
+          normalizedModelScope(`model:${launchId}`).toLowerCase(),
+        );
+      }
+    }
     if (entry.scope)
       knownScopes.add(normalizedModelScope(entry.scope).toLowerCase());
     for (const windowId of entry.windowIds ?? []) {
@@ -484,8 +501,15 @@ export function buildCapabilityModelRecord(
   bands: SpendPriorityBands,
   costBands: CostBands = DEFAULT_COST_BANDS,
   measurement?: CapabilityMeasurement,
+  launchId?: string,
 ): CapabilityModelRecord {
-  const effective = resolveModelAvailability(entry, provider);
+  const resolvedLaunchId =
+    launchId ??
+    (measurement !== undefined
+      ? entry.effortIds?.[measurement.effort]
+      : undefined) ??
+    entry.id;
+  const effective = resolveModelAvailability(entry, provider, resolvedLaunchId);
   const rating = measurement?.rating ?? entry.model.ratings[capability]!;
   const averageTaskCost = measurement
     ? (measurement.averageTaskCost ?? entry.averageTaskCost)
@@ -502,14 +526,10 @@ export function buildCapabilityModelRecord(
   const band: QuotaBand = accountExhausted
     ? "exhausted"
     : classifyQuotaBand(provider.state, effective, bands);
-  const launchId =
-    (measurement !== undefined
-      ? entry.effortIds?.[measurement.effort]
-      : undefined) ?? entry.id;
   return {
     provider: entry.provider,
     ...(provider.accountKey ? { accountKey: provider.accountKey } : {}),
-    id: launchId,
+    id: resolvedLaunchId,
     slug: entry.slug,
     label: entry.label,
     capability,

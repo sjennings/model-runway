@@ -32,6 +32,7 @@ import {
   OVERLAYS_ENV,
   loadOverlays,
 } from "../src/overlays.js";
+import { renderBenchmarkImportToon } from "../src/render.js";
 import type { CapabilityModelsResponse, SelectResponse } from "../src/types.js";
 
 const FIXTURE_PATH = resolve(import.meta.dirname, "fixtures/capabilities.md");
@@ -365,6 +366,18 @@ describe("CLI registration and help (REQ-26)", () => {
       "capabilities.overlays",
     ]) {
       expect(help).toContain(needle);
+    }
+  });
+
+  it("includes a minimal overlay file example with its distinctive fields in command help", () => {
+    const help = renderTopHelp();
+    for (const field of [
+      '"entries":',
+      '"ratings":',
+      '"effort":',
+      '"axisAverageTaskCost":',
+    ]) {
+      expect(help).toContain(field);
     }
   });
 });
@@ -1346,7 +1359,11 @@ describe("public exports and end-to-end models/select integration (REQ-10, REQ-2
       ).stdout,
     ) as SelectResponse;
     expect(selectA.selected).not.toBeNull();
-    expect(["medium", "high"]).toContain(selectA.selected!.effort);
+    expect(selectA.selected).toMatchObject({
+      effort: "medium",
+      tier: "A",
+      averageTaskCost: 0.01,
+    });
     expect(selectA.overlays).toHaveLength(1);
 
     const selectS = JSON.parse(
@@ -1382,11 +1399,19 @@ describe("public exports and end-to-end models/select integration (REQ-10, REQ-2
       "1",
       "--json",
     ];
-    const withOverlay = (await captureCli(baseArgs)).stdout;
-    const noOverlay = (await captureCli([...baseArgs, "--no-overlays"])).stdout;
-    expect(JSON.parse(withOverlay).selected?.slug).toBe(
-      JSON.parse(noOverlay).selected?.slug,
-    );
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now()));
+    try {
+      const withOverlay = (await captureCli(baseArgs)).stdout;
+      const noOverlay = (await captureCli([...baseArgs, "--no-overlays"]))
+        .stdout;
+      const withOverlayPick = JSON.parse(withOverlay) as SelectResponse;
+      const noOverlayPick = JSON.parse(noOverlay) as SelectResponse;
+      expect(withOverlayPick.selected).toEqual(noOverlayPick.selected);
+      expect(withOverlayPick.fallbacks).toEqual(noOverlayPick.fallbacks);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stops models and select on an invalid overlay, and --no-overlays gets past it", async () => {
@@ -1426,5 +1451,229 @@ describe("public exports and end-to-end models/select integration (REQ-10, REQ-2
     ]);
     expect(process.exitCode ?? 0).toBe(0);
     expect(JSON.parse(sClean.stdout)).toHaveProperty("selected");
+  });
+});
+
+describe("importer discovery advice, validation, permissions, and symlinks", () => {
+  it("bases automatic-loading advice on overlay folder and loader filename rule", async () => {
+    useSandbox();
+    const root = sandboxRoot!;
+    const input = writeResults(
+      root,
+      doc([result("openai/gpt-6.2-sol:high", "t1", { score: 0.9 })]),
+    );
+    for (const name of [".hidden.json", "results.txt"]) {
+      const output = join(overlayDir(), name);
+      const summary = await importBenchmark({ file: input, output });
+      expect(summary.note).toBeDefined();
+      expect(summary.note).toMatch(/--overlay/);
+      const toon = renderBenchmarkImportToon(summary, "model-runway");
+      expect(toon).not.toContain(
+        "Loaded automatically from the overlay directory",
+      );
+      expect(toon).toContain("--overlay");
+    }
+
+    const inside = await importBenchmark({
+      file: input,
+      output: join(overlayDir(), "inside.json"),
+    });
+    expect(inside.note).toBeUndefined();
+    expect(renderBenchmarkImportToon(inside, "model-runway")).toContain(
+      "Loaded automatically from the overlay directory",
+    );
+
+    const loaded = loadOverlays({ environment: process.env });
+    expect(loaded.summaries).toHaveLength(1);
+    expect(loaded.summaries[0]?.source).toBe(inside.source);
+  });
+
+  it("rejects results files with Object.prototype axis names", async () => {
+    useSandbox();
+    const root = sandboxRoot!;
+    for (const axis of ["__proto__", "constructor"]) {
+      const input = writeResults(
+        root,
+        doc([result("openai/gpt-6.2-sol:high", "t1", { score: 0.9 })], {
+          axis,
+        }),
+        `results-${axis}.json`,
+      );
+      await expectValidationError(
+        () => importBenchmark({ file: input }),
+        "axis",
+        axis,
+      );
+      expect(existsSync(join(overlayDir(), `${axis}.json`))).toBe(false);
+    }
+  });
+
+  it("keeps an existing file's mode on re-import and process default for a new file", async () => {
+    useSandbox();
+    const root = sandboxRoot!;
+    const input = writeResults(
+      root,
+      doc([result("openai/gpt-6.2-sol:high", "t1", { score: 0.9 })]),
+    );
+    const first = await importBenchmark({ file: input });
+    chmodSync(first.file, 0o600);
+
+    const secondInput = writeResults(
+      root,
+      doc([result("openai/gpt-6.2-sol:high", "t2", { score: 0.8 })], {
+        runId: "run-second",
+      }),
+      "second.json",
+    );
+    await importBenchmark({ file: secondInput });
+    expect(lstatSync(first.file).mode & 0o777).toBe(0o600);
+
+    const newOutput = join(overlayDir(), "brand-new.json");
+    await importBenchmark({ file: input, output: newOutput });
+    expect(lstatSync(newOutput).mode & 0o777).toBe(0o666 & ~process.umask());
+  });
+
+  it("re-import matches an existing entry's slug after trimming and keeps raw slug", async () => {
+    useSandbox();
+    const root = sandboxRoot!;
+    mkdirSync(overlayDir(), { recursive: true });
+    const target = join(overlayDir(), "demo_axis.json");
+    writeJson(target, {
+      schemaVersion: 1,
+      name: "Spaced slug overlay",
+      source: "local:old-run",
+      entries: [
+        {
+          slug: " openai/gpt-6.2-sol ",
+          effort: "high",
+          customField: "keep-me",
+          ratings: {
+            demo_axis: { tier: "C", score: 40 },
+            other_axis: { tier: "B", score: 72 },
+          },
+          axisAverageTaskCost: { demo_axis: 0.9, other_axis: 0.3 },
+        },
+      ],
+    });
+
+    const input = writeResults(
+      root,
+      doc(
+        [
+          result("openai/gpt-6.2-sol:high", "t1", {
+            score: 0.88,
+            costUsd: 0.2,
+          }),
+        ],
+        { runId: "run-spaced" },
+      ),
+    );
+    await importBenchmark({ file: input });
+
+    const raw = readJson(target);
+    expect(raw.source).toBe("local:run-spaced");
+    const entries = raw.entries as Array<Record<string, unknown>>;
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      slug: " openai/gpt-6.2-sol ",
+      customField: "keep-me",
+      ratings: {
+        demo_axis: { score: 88 },
+        other_axis: { score: 72 },
+      },
+      axisAverageTaskCost: { demo_axis: 0.2, other_axis: 0.3 },
+    });
+  });
+
+  it("follows a 25-link symlink chain to the final file without replacing links", async () => {
+    useSandbox();
+    const root = sandboxRoot!;
+    const chainDir = join(root, "chain");
+    mkdirSync(chainDir, { recursive: true });
+    const realFile = join(root, "real-target.json");
+    writeJson(realFile, {
+      schemaVersion: 1,
+      name: "Chain target name",
+      source: "local:old-chain",
+      entries: [],
+    });
+    const links: string[] = [];
+    for (let i = 0; i < 25; i++) {
+      const link = join(chainDir, `link-${i}.json`);
+      const next = i === 24 ? realFile : join(chainDir, `link-${i + 1}.json`);
+      symlinkSync(next, link);
+      links.push(link);
+    }
+
+    const input = writeResults(
+      root,
+      doc([result("openai/gpt-6.2-sol:high", "t1", { score: 0.91 })]),
+    );
+    const summary = await importBenchmark({ file: input, output: links[0] });
+    expect(summary.file).toBe(links[0]);
+    for (const link of links) {
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    }
+    expect(lstatSync(realFile).isSymbolicLink()).toBe(false);
+    const updated = readJson(realFile);
+    expect(updated.name).toBe("Chain target name");
+    expect(updated.source).toBe("local:run-001");
+    expect(updated.entries).toHaveLength(1);
+    expect(readdirSync(chainDir).sort()).toEqual(
+      Array.from({ length: 25 }, (_, i) => `link-${i}.json`).sort(),
+    );
+  });
+
+  it("fails a symlink loop before writing anything and keeps links and directory intact", async () => {
+    useSandbox();
+    const root = sandboxRoot!;
+    const loopDir = join(root, "loop-links");
+    mkdirSync(loopDir, { recursive: true });
+    const a = join(loopDir, "a-loop.json");
+    const b = join(loopDir, "b-loop.json");
+    const self = join(loopDir, "self-loop.json");
+    symlinkSync(b, a);
+    symlinkSync(a, b);
+    symlinkSync(self, self);
+    const before = readdirSync(loopDir).sort();
+
+    const input = writeResults(
+      root,
+      doc([result("openai/gpt-6.2-sol:high", "t1", { score: 0.9 })]),
+    );
+    for (const link of [a, self]) {
+      let caught: unknown;
+      try {
+        await importBenchmark({ file: input, output: link });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(CliError);
+      expect((caught as Error).message).toMatch(/symlink loop/i);
+    }
+    expect(readlinkSync(a)).toBe(b);
+    expect(readlinkSync(b)).toBe(a);
+    expect(readlinkSync(self)).toBe(self);
+    expect(readdirSync(loopDir).sort()).toEqual(before);
+  });
+
+  it("creates the target file for a symlink pointing to a file that does not exist yet", async () => {
+    useSandbox();
+    const root = sandboxRoot!;
+    const targetFile = join(root, "future-dir", "created.json");
+    const link = join(root, "link-new.json");
+    symlinkSync(targetFile, link);
+
+    const input = writeResults(
+      root,
+      doc([result("openai/gpt-6.2-sol:high", "t1", { score: 0.87 })]),
+    );
+    const summary = await importBenchmark({ file: input, output: link });
+    expect(summary.file).toBe(link);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(existsSync(targetFile)).toBe(true);
+    const created = readJson(targetFile);
+    expect(created.source).toBe("local:run-001");
+    expect(created.entries).toHaveLength(1);
   });
 });

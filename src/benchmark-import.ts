@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -15,6 +16,7 @@ import { EFFORT_LADDER, parseEffort, type Effort } from "./effort.js";
 import { CliError } from "./errors.js";
 import { expandHome } from "./lib/user-config.js";
 import {
+  isOverlayFileName,
   loadOverlays,
   resolveOverlayDir,
   validateOverlay,
@@ -55,8 +57,9 @@ export type BenchmarkImportResult = {
   updated: string;
   models: ImportedModelSummary[];
   /**
-   * Present when the file was written outside the overlay directory and so is
-   * not loaded automatically by `models` and `select`.
+   * Present when the written file is not loaded automatically from the overlay
+   * directory by `models` and `select` (outside that folder, or a filename the
+   * overlay loader skips).
    */
   note?: string;
 };
@@ -254,7 +257,12 @@ export async function importBenchmark(
   // Final pre-write validation of the complete document.
   validateOverlay(outgoing, targetPath);
 
-  writeAtomically(writeTargetPath.path, targetPath, outgoing);
+  writeAtomically(
+    writeTargetPath.path,
+    targetPath,
+    outgoing,
+    writeTargetPath.mode,
+  );
 
   const canonicalDir = (dir: string): string => {
     try {
@@ -265,8 +273,10 @@ export async function importBenchmark(
   };
   const outsideOverlayDir =
     canonicalDir(dirname(targetPath)) !== canonicalDir(overlayDir);
-  const note = outsideOverlayDir
-    ? `${targetPath} is outside the overlay directory (${overlayDir}); pass it to models and select with --overlay ${targetPath}, or list it in capabilities.overlays in config.json so it is loaded`
+  const autoLoaded =
+    !outsideOverlayDir && isOverlayFileName(basename(targetPath));
+  const note = !autoLoaded
+    ? `${targetPath} is not loaded automatically from the overlay directory (${overlayDir}); pass it to models and select with --overlay ${targetPath}, or list it in capabilities.overlays in config.json so it is loaded`
     : undefined;
 
   return {
@@ -332,6 +342,16 @@ function readLocalResults(inputPath: string): {
       inputPath,
       "axis",
       "must contain only letters, digits, underscores, or hyphens (it becomes the overlay file name)",
+    );
+  }
+  if (
+    Object.hasOwn(Object.prototype, trimmedAxis) ||
+    Object.hasOwn(Object.prototype, trimmedAxis.toLowerCase())
+  ) {
+    throw resultsError(
+      inputPath,
+      "axis",
+      `must not be a reserved object property name (got "${trimmedAxis}")`,
     );
   }
   const runId = requireString(parsed.runId, inputPath, "runId");
@@ -586,7 +606,8 @@ function mergeGroupIntoEntries(
   axisKey: string,
 ): void {
   const matches = (entry: Record<string, unknown>): boolean =>
-    entry.slug === group.slug &&
+    typeof entry.slug === "string" &&
+    entry.slug.trim() === group.slug &&
     typeof entry.effort === "string" &&
     parseEffort(entry.effort) === group.effort;
   const touchesAxis = (entry: Record<string, unknown>): boolean => {
@@ -659,30 +680,13 @@ function mergeGroupIntoEntries(
 function prepareExistingTarget(targetPath: string): {
   path: string;
   existing?: Record<string, unknown>;
+  mode?: number;
 } {
-  const stat = lstatOrUndefined(targetPath);
+  // Follow the whole link chain (without a hop cap, detecting cycles) so
+  // renaming replaces the final pointed-to file and never replaces a link.
+  const realPath = resolveSymlinkChain(targetPath);
+  const stat = lstatOrUndefined(realPath);
   if (stat === undefined) {
-    return { path: targetPath };
-  }
-  // Follow the link chain so renaming replaces the final pointed-to file and
-  // never replaces a symlink itself.
-  let realPath = targetPath;
-  for (let hop = 0; hop < 16; hop++) {
-    const currentStat = lstatOrUndefined(realPath);
-    if (currentStat?.isSymbolicLink()) {
-      realPath = resolve(dirname(realPath), readlinkSync(realPath));
-      continue;
-    }
-    if (currentStat) {
-      try {
-        realPath = realpathSync(realPath);
-      } catch {
-        // Keep lexical resolved path when realpath is unavailable.
-      }
-    }
-    break;
-  }
-  if (lstatOrUndefined(realPath) === undefined) {
     // Pointed-to file does not exist yet; nothing to merge.
     return { path: realPath };
   }
@@ -710,13 +714,46 @@ function prepareExistingTarget(targetPath: string): {
   const validated = validateOverlay(raw, targetPath);
   // Keep the raw parsed object (not the normalized copy) so extra fields survive.
   void validated;
-  return { path: realPath, existing: raw as Record<string, unknown> };
+  return {
+    path: realPath,
+    existing: raw as Record<string, unknown>,
+    mode: Number(stat.mode) & 0o777,
+  };
+}
+
+function resolveSymlinkChain(targetPath: string): string {
+  let current = targetPath;
+  const seen = new Set<string>([current]);
+  for (;;) {
+    const stat = lstatOrUndefined(current);
+    if (!stat) return current;
+    if (!stat.isSymbolicLink()) {
+      try {
+        return realpathSync(current);
+      } catch {
+        return current;
+      }
+    }
+    const next = resolve(dirname(current), readlinkSync(current));
+    if (seen.has(next)) {
+      throw new CliError(
+        `Symlink loop detected for overlay target ${targetPath}`,
+        "VALIDATION_ERROR",
+        [
+          "Point the overlay target at a file or a symlink chain without a loop",
+        ],
+      );
+    }
+    seen.add(next);
+    current = next;
+  }
 }
 
 function writeAtomically(
   writeTargetPath: string,
   displayTargetPath: string,
   document: Record<string, unknown>,
+  mode?: number,
 ): void {
   const directory = dirname(writeTargetPath);
   // Temp name starts with `.` and does not end with `.json`, so the overlay
@@ -728,6 +765,7 @@ function writeAtomically(
   try {
     mkdirSync(directory, { recursive: true });
     writeFileSync(tempPath, `${JSON.stringify(document, null, 2)}\n`, "utf8");
+    if (mode !== undefined) chmodSync(tempPath, mode);
     renameSync(tempPath, writeTargetPath);
   } catch (error) {
     try {

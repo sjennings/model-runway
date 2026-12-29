@@ -108,8 +108,13 @@ import-benchmark (only --format local):
   6 decimals). Tiers use cutoffs 85,70,50 (S,A,B; else C). Ratings covering fewer
   than --min-tasks (default 10) distinct taskIds are marked provisional. Re-import
   replaces the same slug/effort/axis in <overlay dir>/<axis>.json and keeps the rest.
-  A custom --output outside the overlay directory must be passed with --overlay or
-  listed in capabilities.overlays.
+  A custom --output outside the overlay directory (or with a hidden or non-.json
+  name) must be passed with --overlay or listed in capabilities.overlays.
+  Example overlay file (loaded from the overlay directory or via --overlay):
+  { "schemaVersion": 1, "name": "My overlay", "source": "local:example",
+    "entries": [{ "slug": "lab/model", "effort": "medium",
+                  "ratings": { "demo_axis": { "tier": "A", "score": 82 } },
+                  "axisAverageTaskCost": { "demo_axis": 0.25 } }] }
 
 custom providers:
   Drop JSON manifests into ~/.config/model-runway/providers/ (or $MODEL_RUNWAY_PROVIDERS_DIR).

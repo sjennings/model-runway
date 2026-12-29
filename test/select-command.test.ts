@@ -1042,4 +1042,68 @@ describe("select CLI with per-effort overlays and effortIds (REQ-11..REQ-16)", (
       averageTaskCost: 2,
     });
   });
+
+  it("reserves the quota windows of the launched effort ID scope", async () => {
+    const { capabilitiesPath, overlayPath } = setupOverlayScenario(
+      [
+        swEntry("anthropic/claude-eff-one", "medium", "A", 86, 0.4),
+        swEntry("anthropic/claude-eff-one", "high", "S", 96, 2.5),
+      ],
+      [
+        {
+          provider: "claude",
+          slug: "anthropic/claude-eff-one",
+          effortIds: { medium: "res-med", high: "res-high" },
+        },
+      ],
+    );
+    const baseLane = freshSurplus("claude", 85);
+    PROVIDERS.claude = stubProvider("claude", {
+      ...baseLane,
+      windows: [
+        ...baseLane.windows,
+        {
+          id: "model:res-high",
+          label: "res-high weekly",
+          kind: "model",
+          percentUsed: 40,
+          percentRemaining: 60,
+          windowSeconds: 7 * 86_400,
+          resetsAt: new Date(Date.now() + 4 * 86_400 * 1000).toISOString(),
+        },
+      ],
+    });
+
+    const reserved = JSON.parse(
+      await capture([
+        "select",
+        "--provider",
+        "claude",
+        "--capability",
+        "software_eng",
+        "--tier",
+        "S",
+        "--capabilities",
+        capabilitiesPath,
+        "--overlay",
+        overlayPath,
+        "--seed",
+        "1",
+        "--dispatch",
+        "task-launch-quota",
+        "--json",
+      ]),
+    ) as SelectResponse;
+    await capture(["release", "--dispatch", "task-launch-quota"]);
+
+    expect(reserved.selected).toMatchObject({
+      id: "res-high",
+      effort: "high",
+    });
+    expect(reserved.selected?.quotaScopes).toEqual(["model:res-high"]);
+    expect(reserved.reservation?.model).toBe("res-high");
+    expect(
+      reserved.reservation?.windows.map((window) => window.id).sort(),
+    ).toEqual(["five_hour", "model:res-high"]);
+  });
 });

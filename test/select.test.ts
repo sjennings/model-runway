@@ -2641,3 +2641,187 @@ describe("selectModel per-effort overlay selection (REQ-11..REQ-16)", () => {
     });
   });
 });
+
+describe("selectModel launch-ID quota scopes", () => {
+  const ZERO_TOLERANCE: SelectionConfig = {
+    ...DEFAULT_SELECTION_CONFIG,
+    costRelativeTolerance: 0,
+    costAbsoluteTolerance: 0,
+  };
+
+  function modelWindow(
+    id: string,
+    rem: number,
+  ): ProviderQuota["windows"][number] {
+    return {
+      id,
+      label: id,
+      kind: "model",
+      percentRemaining: rem,
+      percentUsed: 100 - rem,
+      windowSeconds: 7 * 86_400,
+      resetsAt: iso(7 * 86_400),
+    };
+  }
+
+  function laneWithWindows(extra: ProviderQuota["windows"]): ProviderQuota {
+    return withQuotaSemantics(
+      {
+        provider: "claude",
+        label: "claude",
+        windows: [
+          {
+            id: "five_hour",
+            label: "session",
+            kind: "session",
+            percentRemaining: 90,
+            percentUsed: 10,
+            windowSeconds: 18_000,
+            resetsAt: iso(9_000),
+          },
+          ...extra,
+        ],
+        state: { status: "fresh", stale: false },
+      },
+      GENERATED_AT,
+    );
+  }
+
+  function measuredCatalog(
+    ratings: Record<
+      string,
+      { tier: CapabilityTier; score: number; cost: number }
+    >,
+  ): CapabilitiesCatalog {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-launch-q` | $4 | eff:high | overall:A(140) | sw:A",
+    ]);
+    const model = catalog.models[0]!;
+    model.effortRatings = {};
+    model.effortAxisTaskCosts = {};
+    for (const [effort, spec] of Object.entries(ratings)) {
+      model.effortRatings[effort as Effort] = {
+        software_eng: {
+          tier: spec.tier,
+          score: spec.score,
+          provisional: false,
+        },
+      };
+      model.effortAxisTaskCosts[effort as Effort] = {
+        software_eng: spec.cost,
+      };
+    }
+    return catalog;
+  }
+
+  it("gates measured candidates on an exhausted model:<launch id> scope before model:<base id>", () => {
+    const catalog = measuredCatalog({
+      medium: { tier: "A", score: 85, cost: 0.5 },
+      high: { tier: "A", score: 90, cost: 0.05 },
+    });
+    const lane = laneWithWindows([
+      modelWindow("model:base-quota", 85),
+      modelWindow("model:map-high", 0),
+    ]);
+    const response = selectModel(quota(lane), catalog, {
+      capability: "software_eng",
+      minTier: "A",
+      seed: 1,
+      full: true,
+      selection: ZERO_TOLERANCE,
+      capabilitiesConfig: {
+        modelOverrides: [
+          {
+            provider: "claude",
+            slug: "anthropic/claude-launch-q",
+            id: "base-quota",
+            effortIds: { medium: "map-med", high: "map-high" },
+          },
+        ],
+      },
+    });
+    expect(response.selected).toMatchObject({
+      id: "map-med",
+      effort: "medium",
+    });
+    expect(response.excluded).toContainEqual(
+      expect.objectContaining({
+        id: "map-high",
+        effort: "high",
+        cause: "exhausted",
+      }),
+    );
+  });
+
+  it("gates the published candidate in select on its launch ID scope", () => {
+    const catalog = measuredCatalog({
+      medium: { tier: "A", score: 85, cost: 0.5 },
+    });
+    const lane = laneWithWindows([
+      modelWindow("model:base-quota", 85),
+      modelWindow("model:map-pub", 0),
+    ]);
+    const response = selectModel(quota(lane), catalog, {
+      capability: "software_eng",
+      minTier: "A",
+      effort: "low",
+      seed: 1,
+      full: true,
+      selection: ZERO_TOLERANCE,
+      capabilitiesConfig: {
+        modelOverrides: [
+          {
+            provider: "claude",
+            slug: "anthropic/claude-launch-q",
+            id: "base-quota",
+            effortIds: { low: "map-pub", medium: "map-med" },
+          },
+        ],
+      },
+    });
+    expect(response.selected).toBeNull();
+    expect(response.reason).toBe("no_eligible_model");
+    expect(response.excluded).toContainEqual(
+      expect.objectContaining({ id: "map-pub", cause: "exhausted" }),
+    );
+  });
+
+  it("keeps efforts separate candidates when their launch-ID quota scopes differ", () => {
+    const catalog = measuredCatalog({
+      medium: { tier: "A", score: 85, cost: 0.2 },
+      high: { tier: "A", score: 90, cost: 0.3 },
+    });
+    const lane = laneWithWindows([
+      modelWindow("model:base-quota", 85),
+      modelWindow("model:map-med", 70),
+      modelWindow("model:map-high", 65),
+    ]);
+    const response = selectModel(quota(lane), catalog, {
+      capability: "software_eng",
+      minTier: "A",
+      seed: 1,
+      full: true,
+      selection: ZERO_TOLERANCE,
+      capabilitiesConfig: {
+        modelOverrides: [
+          {
+            provider: "claude",
+            slug: "anthropic/claude-launch-q",
+            id: "base-quota",
+            effortIds: { medium: "map-med", high: "map-high" },
+          },
+        ],
+      },
+    });
+    const offeredIds = new Set([
+      response.selected?.id,
+      ...response.pool.map((m) => m.id),
+      ...response.fallbacks.map((m) => m.id),
+    ]);
+    expect(offeredIds.has("map-med")).toBe(true);
+    expect(offeredIds.has("map-high")).toBe(true);
+    expect(
+      (response.excluded ?? []).filter((row) => row.cause === "shared_scope"),
+    ).toEqual([]);
+  });
+});
