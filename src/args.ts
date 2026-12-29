@@ -6,6 +6,11 @@ import {
   type Effort,
   type EffortPolicy,
 } from "./effort.js";
+import {
+  IMPORT_BENCHMARK_FORMAT,
+  validateMinTasks,
+  validateTierCutoffs,
+} from "./benchmark-import.js";
 import { CliError } from "./errors.js";
 import {
   isProviderId,
@@ -538,6 +543,157 @@ export function parseRejectFlags(args: string[]): RejectFlags {
     ...(fromOutput !== undefined ? { fromOutput } : {}),
     ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
     clear,
+    json,
+  };
+}
+
+export type ImportBenchmarkFlags = {
+  /** Positional path to the local benchmark results JSON file. */
+  file: string;
+  /** Input format (`local` only). */
+  format: string;
+  output?: string;
+  tierCutoffs?: [number, number, number];
+  minTasks?: number;
+  capabilities?: string;
+  json: boolean;
+};
+
+/**
+ * `import-benchmark <file> --format local [--output <file>]`
+ * `[--tier-cutoffs <s,a,b>] [--min-tasks <n>] [--capabilities <file|url>] [--json]`.
+ */
+export function parseImportBenchmarkFlags(
+  args: string[],
+): ImportBenchmarkFlags {
+  let file: string | undefined;
+  let format: string = IMPORT_BENCHMARK_FORMAT;
+  let output: string | undefined;
+  let tierCutoffs: [number, number, number] | undefined;
+  let minTasks: number | undefined;
+  let capabilities: string | undefined;
+  let json = false;
+
+  for (let index = 0; index < args.length; ) {
+    const arg = args[index]!;
+    if (arg === "--") {
+      index++;
+      continue;
+    }
+    if (arg === "--json") {
+      json = true;
+      index++;
+      continue;
+    }
+    const formatFlag = flagValue(args, index, "--format");
+    if (formatFlag) {
+      const value = requireValue(
+        "--format",
+        formatFlag.value,
+        `"${IMPORT_BENCHMARK_FORMAT}" (the only supported format)`,
+      );
+      if (value !== IMPORT_BENCHMARK_FORMAT) {
+        throw new CliError(
+          `Unsupported --format "${value}": only "local" is supported (pass --format local)`,
+          "VALIDATION_ERROR",
+          ["Pass --format local, or omit --format to use local"],
+        );
+      }
+      format = value;
+      index += formatFlag.consumed;
+      continue;
+    }
+    const outputFlag = flagValue(args, index, "--output");
+    if (outputFlag) {
+      output = requireValue(
+        "--output",
+        outputFlag.value,
+        "an output file path",
+      );
+      index += outputFlag.consumed;
+      continue;
+    }
+    const cutoffsFlag = flagValue(args, index, "--tier-cutoffs");
+    if (cutoffsFlag) {
+      const value = requireValue(
+        "--tier-cutoffs",
+        cutoffsFlag.value,
+        "three comma-separated numbers from 0 to 100 (for example 85,70,50)",
+      );
+      const parts = value.split(/[\s,]+/);
+      if (parts.some((part) => part === "")) {
+        throw new CliError(
+          `--tier-cutoffs must be three comma-separated numbers (got "${value}")`,
+          "VALIDATION_ERROR",
+          ["Example: --tier-cutoffs 85,70,50"],
+        );
+      }
+      const numbers = parts.map((part) => {
+        if (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(part)) {
+          throw new CliError(
+            `--tier-cutoffs values must be numbers (got "${part}")`,
+            "VALIDATION_ERROR",
+            ["Example: --tier-cutoffs 85,70,50"],
+          );
+        }
+        return Number(part);
+      });
+      tierCutoffs = validateTierCutoffs(numbers);
+      index += cutoffsFlag.consumed;
+      continue;
+    }
+    const minTasksFlag = flagValue(args, index, "--min-tasks");
+    if (minTasksFlag) {
+      const value = requireValue(
+        "--min-tasks",
+        minTasksFlag.value,
+        "an integer of at least 1",
+      );
+      if (!/^\d+$/.test(value)) {
+        throw new CliError(
+          `--min-tasks requires an integer of at least 1 (got "${value}")`,
+          "VALIDATION_ERROR",
+          ["Example: --min-tasks 10"],
+        );
+      }
+      minTasks = validateMinTasks(Number(value));
+      index += minTasksFlag.consumed;
+      continue;
+    }
+    const capabilitiesFlag = flagValue(args, index, "--capabilities");
+    if (capabilitiesFlag) {
+      capabilities = parseTextValue(
+        capabilitiesFlag.value,
+        capabilitiesFlag.consumed === 2,
+        CAPABILITIES_VALUE,
+      );
+      index += capabilitiesFlag.consumed;
+      continue;
+    }
+    if (!arg.startsWith("-") && file === undefined) {
+      file = arg;
+      index++;
+      continue;
+    }
+    throw new CliError(`unknown argument: ${arg}`, "VALIDATION_ERROR", [
+      "Run `model-runway import-benchmark <file> --format local [--json]`",
+    ]);
+  }
+
+  if (file === undefined) {
+    throw new CliError(
+      "import-benchmark requires a results file argument",
+      "VALIDATION_ERROR",
+      ["Run `model-runway import-benchmark <file> --format local`"],
+    );
+  }
+  return {
+    file,
+    format,
+    ...(output !== undefined ? { output } : {}),
+    ...(tierCutoffs !== undefined ? { tierCutoffs } : {}),
+    ...(minTasks !== undefined ? { minTasks } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
     json,
   };
 }

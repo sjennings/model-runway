@@ -61,7 +61,23 @@ export {
   effectiveCapabilityScore,
   resolveModelAvailability,
 } from "./capability-models.js";
-export { SNAPSHOT_ENV, fetchQuota } from "./commands.js";
+export {
+  SNAPSHOT_ENV,
+  fetchQuota,
+  importBenchmarkCommand,
+} from "./commands.js";
+export {
+  DEFAULT_MIN_TASKS,
+  DEFAULT_TIER_CUTOFFS,
+  IMPORT_BENCHMARK_FORMAT,
+  importBenchmark,
+  validateMinTasks,
+  validateTierCutoffs,
+  type BenchmarkImportResult,
+  type ImportBenchmarkOptions,
+  type ImportedModelSummary,
+  type ImportTierCutoffs,
+} from "./benchmark-import.js";
 export { compareModelsByRunway } from "./models.js";
 export { selectModel, type SelectModelOptions } from "./select.js";
 export {

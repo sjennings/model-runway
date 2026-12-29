@@ -5,12 +5,14 @@ import {
   parseModelsFlags,
   parseSelectFlags,
   parseListFlags,
+  parseImportBenchmarkFlags,
   parseRejectFlags,
   parseReleaseFlags,
   readMaxAgeEnv,
   parseThemeValue,
   type QuotaFlags,
 } from "./args.js";
+import { importBenchmark } from "./benchmark-import.js";
 import {
   availableCapabilityAxes,
   capabilityProvidersFor,
@@ -64,6 +66,7 @@ import {
   quotaJsonReport,
   redactedResponse,
   renderAuthToon,
+  renderBenchmarkImportToon,
   renderCapabilityModelsToon,
   renderQuotaToon,
   renderSelectToon,
@@ -776,6 +779,39 @@ function ledgerError(error: unknown): unknown {
     );
   }
   return error;
+}
+
+export async function importBenchmarkCommand(
+  args: string[],
+  context?: QuotaContext,
+): Promise<string> {
+  const flags = parseImportBenchmarkFlags(args);
+  const config = loadModelRunwayConfig();
+  const result = await importBenchmark({
+    file: flags.file,
+    format: flags.format,
+    ...(flags.output !== undefined ? { output: flags.output } : {}),
+    ...(flags.tierCutoffs !== undefined
+      ? { tierCutoffs: flags.tierCutoffs }
+      : {}),
+    ...(flags.minTasks !== undefined ? { minTasks: flags.minTasks } : {}),
+    ...(flags.capabilities !== undefined
+      ? { capabilities: flags.capabilities }
+      : {}),
+    capabilitiesConfig: {
+      ...(config.capabilities.source !== undefined
+        ? { source: config.capabilities.source }
+        : {}),
+      ...(config.capabilities.ttlSeconds !== undefined
+        ? { ttlSeconds: config.capabilities.ttlSeconds }
+        : {}),
+    },
+    ...(config.capabilities.overlays !== undefined
+      ? { configOverlays: config.capabilities.overlays }
+      : {}),
+  });
+  if (flags.json) return JSON.stringify(result, null, 2);
+  return renderBenchmarkImportToon(result, context?.binPath ?? "model-runway");
 }
 
 export function releaseCommand(args: string[]): string {

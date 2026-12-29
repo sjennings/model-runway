@@ -1,3 +1,4 @@
+import type { BenchmarkImportResult } from "./benchmark-import.js";
 import { quotaHelpLines } from "./advice.js";
 import { formatTier } from "./capabilities.js";
 import { accountColumns } from "./providers/accounts.js";
@@ -781,6 +782,47 @@ export function renderCapabilityModelsToon(
         : "Default model order is deterministic and non-preferential (provider, then id)",
       `Run \`model-runway models --capability ${response.capability} --sort tier\`, \`--sort score\`, or \`--sort runway\` for explicit ordering`,
       `Run \`model-runway models --capability ${response.capability} --json\` for structured capability and quota evidence`,
+    ]),
+  );
+  return blocks.join("\n");
+}
+
+export function renderBenchmarkImportToon(
+  response: BenchmarkImportResult,
+  binPath: string,
+): string {
+  const models = response.models.map((model) => ({
+    slug: model.slug,
+    effort: model.effort,
+    tier: model.tier,
+    score: model.score,
+    ...(model.taskCostUsd !== undefined
+      ? { taskCostUsd: model.taskCostUsd }
+      : {}),
+    distinctTasks: model.distinctTasks,
+    provisional: model.provisional,
+  }));
+  const blocks = [
+    encode({
+      bin: collapseHome(binPath),
+      description: "Imported local benchmark results into an overlay",
+      file: response.file,
+      axis: response.axis,
+      name: response.name,
+      source: response.source,
+      updated: response.updated,
+    }),
+    encode({ models }),
+  ];
+  if (response.note !== undefined) {
+    blocks.push(encode({ note: response.note }));
+  }
+  blocks.push(
+    renderHelp([
+      `Overlay axis: ${response.axis}. Run \`model-runway models --capability ${response.axis}\` to inspect measured rows.`,
+      response.note !== undefined
+        ? response.note
+        : "Loaded automatically from the overlay directory by models and select (unless --no-overlays is passed).",
     ]),
   );
   return blocks.join("\n");
