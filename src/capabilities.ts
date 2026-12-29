@@ -5,7 +5,7 @@ import type {
   CapabilityModelOverride,
   UserCapabilitiesConfig,
 } from "./config.js";
-import { parseEffort, type Effort } from "./effort.js";
+import { orderEfforts, parseEffort, type Effort } from "./effort.js";
 import { CliError } from "./errors.js";
 import {
   ensurePrivateParent,
@@ -696,6 +696,8 @@ export type ResolvedCapabilityModel = {
   costTier?: CostTier;
   /** Optional supported efforts override from manifest/config. */
   efforts?: Effort[];
+  /** Optional per-effort launch model IDs (filtered to unclaimed launch IDs). */
+  effortIds?: Partial<Record<Effort, string>>;
 };
 
 /**
@@ -763,8 +765,37 @@ export function resolveProviderCapabilityModels(
       const windowIds = override?.windowIds ?? rule?.windowIds;
       const explicitJoin =
         override?.scope !== undefined || (override?.windowIds?.length ?? 0) > 0;
-      const efforts = override?.efforts ?? rule?.efforts;
+      let efforts: Effort[] | undefined = override?.efforts ?? rule?.efforts;
+      let effortIds: Partial<Record<Effort, string>> | undefined;
 
+      if (override?.effortIds !== undefined) {
+        // effortIds keys are this model's supported efforts. Never offer a launch
+        // ID already claimed by an earlier model on this provider (first-wins).
+        effortIds = {};
+        efforts = [];
+        for (const effort of orderEfforts(
+          Object.keys(override.effortIds)
+            .map((key) => parseEffort(key))
+            .filter((value): value is Effort => value !== undefined),
+        )) {
+          const launchId = override.effortIds[effort];
+          if (
+            launchId === undefined ||
+            seenIds.has(launchId) ||
+            Object.values(effortIds).includes(launchId)
+          ) {
+            continue;
+          }
+          effortIds[effort] = launchId;
+          efforts.push(effort);
+        }
+        if (efforts.length === 0) continue;
+        for (const launchId of Object.values(effortIds)) {
+          seenIds.add(launchId);
+        }
+      }
+
+      seenIds.add(id);
       resolved.push({
         provider: manifest.id,
         id,
@@ -781,6 +812,7 @@ export function resolveProviderCapabilityModels(
           ? { costTier: override.costTier }
           : {}),
         ...(efforts !== undefined ? { efforts } : {}),
+        ...(effortIds !== undefined ? { effortIds } : {}),
       });
     }
   }

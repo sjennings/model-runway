@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseSelectFlags } from "../src/args.js";
 import { main } from "../src/cli.js";
+import { execFileText } from "../src/lib/process.js";
 import { PROVIDERS } from "../src/providers/index.js";
 import type {
   ProviderAdapter,
@@ -11,6 +12,12 @@ import type {
   ProviderQuota,
   SelectResponse,
 } from "../src/types.js";
+
+vi.mock("../src/lib/process.js", async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import("../src/lib/process.js")>();
+  return { ...original, execFileText: vi.fn() };
+});
 
 const FIXTURE_PATH = resolve(import.meta.dirname, "fixtures/capabilities.md");
 const originalProviders = { ...PROVIDERS };
@@ -21,6 +28,7 @@ let tempDir: string | undefined;
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.mocked(execFileText).mockReset();
   Object.assign(PROVIDERS, originalProviders);
   if (originalCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
   else process.env.XDG_CACHE_HOME = originalCacheHome;
@@ -420,5 +428,521 @@ describe("select CLI end-to-end", () => {
       id: "claude-sonnet-5-5",
       cause: "rejected",
     });
+  });
+});
+
+describe("select CLI with per-effort overlays and effortIds (REQ-11..REQ-16)", () => {
+  function setupOverlayScenario(
+    entries: unknown[],
+    overrides: Record<string, unknown>[] = [],
+    extraSelection: Record<string, unknown> = {},
+  ): { dir: string; capabilitiesPath: string; overlayPath: string } {
+    const dir = useSandbox();
+    vi.stubEnv("MODEL_RUNWAY_OVERLAYS_DIR", join(dir, "overlay-dir"));
+    delete process.env.MODEL_RUNWAY_OVERLAYS;
+    vi.stubEnv("MODEL_RUNWAY_DISCOVERY", "0");
+    vi.stubEnv("MODEL_RUNWAY_ORCA_MODELS", "0");
+
+    const capabilitiesPath = join(dir, "capabilities.md");
+    writeFileSync(
+      capabilitiesPath,
+      [
+        "# Model Capabilities Routing Guide (`2026-12`, updated 2026-12-09)",
+        "",
+        "## 3. Active Model Quick Reference",
+        "",
+        "- `anthropic/claude-eff-one` | $4 | eff:high | overall:A(140) | sw:A",
+        "- `anthropic/claude-eff-two` | $6 | eff:high | overall:A(140) | sw:A",
+        "- `anthropic/claude-eff-only` | - | eff:high | overall:B(110)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const overlayPath = join(dir, "overlay.json");
+    mkdirSync(join(overlayPath, ".."), { recursive: true });
+    writeFileSync(
+      overlayPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "select effort overlay",
+        source: "synthetic-bench",
+        updated: "2026-12-10",
+        entries,
+      }),
+      "utf8",
+    );
+    const configDir = join(dir, "config", "model-runway");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, "config.json"),
+      JSON.stringify({
+        selection: extraSelection,
+        capabilities: { modelOverrides: overrides },
+      }),
+      "utf8",
+    );
+    PROVIDERS.claude = stubProvider("claude", freshSurplus("claude", 85));
+    return { dir, capabilitiesPath, overlayPath };
+  }
+
+  const swEntry = (
+    slug: string,
+    effort: string,
+    tier: string,
+    score: number,
+    cost?: number,
+  ) => ({
+    slug,
+    effort,
+    ratings: { software_eng: { tier, score } },
+    ...(cost !== undefined
+      ? { axisAverageTaskCost: { software_eng: cost } }
+      : {}),
+  });
+
+  it("REQ-11 & REQ-13: tier A picks cheaper medium, tier S picks high, and --effort pins launch effort", async () => {
+    const { capabilitiesPath, overlayPath } = setupOverlayScenario([
+      swEntry("anthropic/claude-eff-one", "medium", "A", 83, 0.5),
+      swEntry("anthropic/claude-eff-one", "high", "S", 94, 3),
+    ]);
+    const baseArgs = [
+      "select",
+      "--provider",
+      "claude",
+      "--capability",
+      "software_eng",
+      "--capabilities",
+      capabilitiesPath,
+      "--overlay",
+      overlayPath,
+      "--seed",
+      "1",
+    ];
+
+    const tierA = JSON.parse(
+      await capture([...baseArgs, "--tier", "A", "--json"]),
+    ) as SelectResponse;
+    expect(tierA.selected).toMatchObject({
+      id: "claude-eff-one",
+      effort: "medium",
+      averageTaskCost: 0.5,
+    });
+    expect(tierA.overlays).toEqual([
+      expect.objectContaining({ name: "select effort overlay" }),
+    ]);
+
+    const tierS = JSON.parse(
+      await capture([...baseArgs, "--tier", "S", "--json"]),
+    ) as SelectResponse;
+    expect(tierS.selected).toMatchObject({
+      effort: "high",
+      tier: "S",
+      averageTaskCost: 3,
+    });
+
+    const pinnedMedium = JSON.parse(
+      await capture([
+        ...baseArgs,
+        "--tier",
+        "A",
+        "--effort",
+        "medium",
+        "--json",
+      ]),
+    ) as SelectResponse;
+    expect(pinnedMedium.selected?.effort).toBe("medium");
+
+    // --effort high on tier A selects measured high even though tier S measurement.
+    const pinnedHigh = JSON.parse(
+      await capture([...baseArgs, "--tier", "A", "--effort", "high", "--json"]),
+    ) as SelectResponse;
+    expect(pinnedHigh.selected).toMatchObject({ effort: "high", score: 94 });
+  });
+
+  it("REQ-14 & REQ-26 behavior: --effort-policy flag and config.json effortPolicy turn off REQ-11 comparison", async () => {
+    const entries = [
+      swEntry("anthropic/claude-eff-one", "medium", "A", 90, 3),
+      swEntry("anthropic/claude-eff-one", "high", "A", 82, 0.2),
+    ];
+    // Without policy: cheapest measured `high` ($0.2) wins at tier A.
+    const noPolicy = setupOverlayScenario(entries);
+    const free = JSON.parse(
+      await capture([
+        "select",
+        "--provider",
+        "claude",
+        "--capability",
+        "software_eng",
+        "--tier",
+        "A",
+        "--capabilities",
+        noPolicy.capabilitiesPath,
+        "--overlay",
+        noPolicy.overlayPath,
+        "--seed",
+        "1",
+        "--json",
+      ]),
+    ) as SelectResponse;
+    expect(free.selected).toMatchObject({
+      effort: "high",
+      averageTaskCost: 0.2,
+    });
+
+    // Flag policy balanced at tier A targets medium -> measured medium ($3) used.
+    const byFlag = JSON.parse(
+      await capture([
+        "select",
+        "--provider",
+        "claude",
+        "--capability",
+        "software_eng",
+        "--tier",
+        "A",
+        "--capabilities",
+        noPolicy.capabilitiesPath,
+        "--overlay",
+        noPolicy.overlayPath,
+        "--effort-policy",
+        "balanced",
+        "--seed",
+        "1",
+        "--json",
+      ]),
+    ) as SelectResponse;
+    expect(byFlag.selected).toMatchObject({
+      effort: "medium",
+      averageTaskCost: 3,
+    });
+
+    // Config selection.effortPolicy also turns off REQ-11 comparison.
+    setupOverlayScenario(entries, [], { effortPolicy: "balanced" });
+    const byConfig = JSON.parse(
+      await capture([
+        "select",
+        "--provider",
+        "claude",
+        "--capability",
+        "software_eng",
+        "--tier",
+        "A",
+        "--capabilities",
+        noPolicy.capabilitiesPath,
+        "--overlay",
+        noPolicy.overlayPath,
+        "--seed",
+        "1",
+        "--json",
+      ]),
+    ) as SelectResponse;
+    expect(byConfig.selected).toMatchObject({
+      effort: "medium",
+      averageTaskCost: 3,
+    });
+  });
+
+  it("REQ-13: --effort without measured or published rating on axis returns no_eligible_model with not_measured", async () => {
+    const { dir, overlayPath } = setupOverlayScenario([
+      swEntry("anthropic/claude-eff-only", "medium", "A", 85, 0.4),
+    ]);
+    const soloCapabilities = join(dir, "solo-capabilities.md");
+    writeFileSync(
+      soloCapabilities,
+      [
+        "# Model Capabilities Routing Guide (`2026-12`, updated 2026-12-09)",
+        "",
+        "## 3. Active Model Quick Reference",
+        "",
+        "- `anthropic/claude-eff-only` | - | eff:high | overall:B(110)",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const response = JSON.parse(
+      await capture([
+        "select",
+        "--provider",
+        "claude",
+        "--capability",
+        "software_eng",
+        "--tier",
+        "A",
+        "--effort",
+        "high",
+        "--capabilities",
+        soloCapabilities,
+        "--overlay",
+        overlayPath,
+        "--json",
+      ]),
+    ) as SelectResponse;
+    expect(response.selected).toBeNull();
+    expect(response.reason).toBe("no_eligible_model");
+    expect(response.excluded).toEqual([
+      { provider: "claude", id: "claude-eff-only", cause: "not_measured" },
+    ]);
+  });
+
+  it("REQ-15: excluded rows for different efforts of one model are distinguishable in JSON and TOON", async () => {
+    const { capabilitiesPath, overlayPath } = setupOverlayScenario(
+      [
+        // Two sub-tier measured efforts on claude-eff-two (tier C) plus a strong
+        // measured effort on claude-eff-one (tier S) which wins.
+        swEntry("anthropic/claude-eff-two", "low", "C", 40, 0.1),
+        swEntry("anthropic/claude-eff-two", "medium", "C", 45, 0.2),
+        swEntry("anthropic/claude-eff-one", "high", "S", 96, 1),
+      ],
+      [
+        {
+          provider: "claude",
+          slug: "anthropic/claude-eff-two",
+          efforts: ["low", "medium"],
+        },
+        {
+          provider: "claude",
+          slug: "anthropic/claude-eff-one",
+          efforts: ["high"],
+        },
+      ],
+    );
+    const args = [
+      "select",
+      "--provider",
+      "claude",
+      "--capability",
+      "software_eng",
+      "--tier",
+      "S",
+      "--capabilities",
+      capabilitiesPath,
+      "--overlay",
+      overlayPath,
+      "--seed",
+      "1",
+      "--full",
+    ];
+    const json = JSON.parse(
+      await capture([...args, "--json"]),
+    ) as SelectResponse;
+    const lowRows = (json.excluded ?? []).filter((row) => row.effort === "low");
+    const mediumRows = (json.excluded ?? []).filter(
+      (row) => row.effort === "medium",
+    );
+    expect(lowRows).toHaveLength(1);
+    expect(mediumRows).toHaveLength(1);
+    expect(lowRows[0]?.id).toBe(mediumRows[0]?.id);
+    expect(lowRows[0]).not.toEqual(mediumRows[0]);
+
+    const toon = await capture(args);
+    const excludedSection = toon.slice(toon.indexOf("excluded["));
+    expect(excludedSection).toContain("effort");
+    const lines = excludedSection
+      .split("\n")
+      .filter(
+        (line) =>
+          line.includes("claude-eff-two") && line.includes("below_tier"),
+      );
+    expect(lines).toHaveLength(2);
+    expect(lines.some((l) => /\blow\b/.test(l))).toBe(true);
+    expect(lines.some((l) => /\bmedium\b/.test(l))).toBe(true);
+    expect(lines[0]).not.toBe(lines[1]);
+  });
+
+  it("REQ-16 & Ruling 8: effortIds launches selected effort under its own ID and reserves that ID and effort", async () => {
+    const { dir, capabilitiesPath, overlayPath } = setupOverlayScenario(
+      [
+        swEntry("anthropic/claude-eff-one", "medium", "A", 86, 0.4),
+        swEntry("anthropic/claude-eff-one", "high", "S", 96, 2.5),
+      ],
+      [
+        {
+          provider: "claude",
+          slug: "anthropic/claude-eff-one",
+          effortIds: { medium: "launch-m-med", high: "launch-m-high" },
+        },
+      ],
+    );
+    const baseArgs = [
+      "select",
+      "--provider",
+      "claude",
+      "--capability",
+      "software_eng",
+      "--tier",
+      "S",
+      "--capabilities",
+      capabilitiesPath,
+      "--overlay",
+      overlayPath,
+      "--seed",
+      "1",
+    ];
+
+    // Reservation uses selected effort, not query.targetEffort: tier B target is
+    // low, but measured medium is selected -> reservation.effort is medium.
+    const tierBReserved = JSON.parse(
+      await capture([
+        "select",
+        "--provider",
+        "claude",
+        "--capability",
+        "software_eng",
+        "--tier",
+        "B",
+        "--capabilities",
+        capabilitiesPath,
+        "--overlay",
+        overlayPath,
+        "--seed",
+        "1",
+        "--dispatch",
+        "task-eff-b",
+        "--json",
+      ]),
+    ) as SelectResponse;
+    expect(tierBReserved.query.targetEffort).toBe("low");
+    expect(tierBReserved.selected).toMatchObject({
+      id: "launch-m-med",
+      effort: "medium",
+    });
+    expect(tierBReserved.reservation).toMatchObject({
+      model: "launch-m-med",
+      effort: "medium",
+    });
+    await capture(["release", "--dispatch", "task-eff-b"]);
+
+    const reserved = JSON.parse(
+      await capture([...baseArgs, "--dispatch", "task-eff-1", "--json"]),
+    ) as SelectResponse;
+    expect(reserved.selected).toMatchObject({
+      id: "launch-m-high",
+      effort: "high",
+    });
+    expect(reserved.reservation).toMatchObject({
+      model: "launch-m-high",
+      effort: "high",
+    });
+
+    // Refuse launch ID launch-m-high via agent output: next select excludes that
+    // effort under its launch ID and falls back to medium under launch-m-med.
+    const logFile = join(dir, "worker.log");
+    writeFileSync(
+      logFile,
+      "There's an issue with the selected model (launch-m-high). It may not exist or you may not have access to it.\n",
+    );
+    await capture([
+      "reject",
+      "--provider",
+      "claude",
+      "--model",
+      "launch-m-high",
+      "--from-output",
+      logFile,
+    ]);
+
+    const afterReject = JSON.parse(
+      await capture([
+        "select",
+        "--provider",
+        "claude",
+        "--capability",
+        "software_eng",
+        "--tier",
+        "A",
+        "--capabilities",
+        capabilitiesPath,
+        "--overlay",
+        overlayPath,
+        "--seed",
+        "1",
+        "--full",
+        "--json",
+      ]),
+    ) as SelectResponse;
+    expect(afterReject.selected).toMatchObject({
+      id: "launch-m-med",
+      effort: "medium",
+    });
+    expect(afterReject.excluded).toContainEqual(
+      expect.objectContaining({
+        id: "launch-m-high",
+        cause: "rejected",
+      }),
+    );
+  });
+
+  it("REQ-16: selectCommand checks Orca against measured launch IDs including measured-only models", async () => {
+    const { capabilitiesPath, overlayPath } = setupOverlayScenario(
+      [
+        swEntry("anthropic/claude-eff-one", "medium", "A", 85, 0.5),
+        swEntry("anthropic/claude-eff-one", "high", "S", 95, 2),
+        swEntry("anthropic/claude-eff-only", "medium", "A", 88, 0.4),
+      ],
+      [
+        {
+          provider: "claude",
+          slug: "anthropic/claude-eff-one",
+          effortIds: { medium: "orca-one-med", high: "orca-one-high" },
+        },
+        {
+          provider: "claude",
+          slug: "anthropic/claude-eff-only",
+          effortIds: { medium: "orca-only-med" },
+        },
+      ],
+    );
+    vi.stubEnv("MODEL_RUNWAY_ORCA_MODELS", "1");
+    vi.mocked(execFileText).mockResolvedValue(
+      JSON.stringify({
+        ok: true,
+        result: { models: [{ id: "orca-one-med" }] },
+      }),
+    );
+
+    const response = JSON.parse(
+      await capture([
+        "select",
+        "--provider",
+        "claude",
+        "--capability",
+        "software_eng",
+        "--tier",
+        "A",
+        "--capabilities",
+        capabilitiesPath,
+        "--overlay",
+        overlayPath,
+        "--seed",
+        "1",
+        "--full",
+        "--json",
+      ]),
+    ) as SelectResponse & {
+      orcaModels?: { skipped: Array<{ provider: string; id: string }> };
+    };
+
+    expect(execFileText).toHaveBeenCalled();
+    // Only orca-one-med is listed by Orca, so it wins.
+    expect(response.selected).toMatchObject({
+      id: "orca-one-med",
+      effort: "medium",
+    });
+    const skippedIds = (response.orcaModels?.skipped ?? []).map((s) => s.id);
+    expect(skippedIds).toContain("orca-one-high");
+    expect(skippedIds).toContain("orca-only-med");
+    expect(skippedIds).not.toContain("orca-one-med");
+    expect(response.excluded).toContainEqual(
+      expect.objectContaining({
+        id: "orca-one-high",
+        cause: "not_listed",
+        effort: "high",
+      }),
+    );
+    expect(response.excluded).toContainEqual(
+      expect.objectContaining({
+        id: "orca-only-med",
+        cause: "not_listed",
+      }),
+    );
   });
 });

@@ -1062,10 +1062,20 @@ describe("REQ-07, REQ-08, INV-4: measurements and overlay-only models", () => {
     expect(sel.overlays).toEqual([
       { name: "extra-models", source: "invented-suite", updated: "2027-04-01" },
     ]);
-    // Until slice 3, select on an axis rated only by overlays returns
-    // no_eligible_model cleanly without crashing.
-    expect(sel.selected).toBeNull();
-    expect(sel.reason).toBe("no_eligible_model");
+    // Slice 3: select on an axis rated only by overlays selects the measured
+    // candidate under its measured effort, without published-only fields.
+    expect(sel.selected).toMatchObject({
+      slug: "anthropic/claude-invented-overlay-only",
+      id: "claude-invented-overlay-only",
+      effort: "high",
+      tier: "S",
+      score: 91,
+      averageTaskCost: 1.2,
+    });
+    expect(sel.reason).not.toBe("no_eligible_model");
+    expect(sel.selected && "overallScore" in sel.selected).toBe(false);
+    expect(sel.selected && "overallTier" in sel.selected).toBe(false);
+    expect(sel.selected && "openWeights" in sel.selected).toBe(false);
 
     const selLongAxis = JSON.parse(
       await selectCommand(
@@ -1084,8 +1094,13 @@ describe("REQ-07, REQ-08, INV-4: measurements and overlay-only models", () => {
       ),
     ) as SelectResponse;
     expect(selLongAxis.query.capability).toBe("model_craft");
-    expect(selLongAxis.selected).toBeNull();
-    expect(selLongAxis.reason).toBe("no_eligible_model");
+    expect(selLongAxis.selected).toMatchObject({
+      slug: "anthropic/claude-invented-overlay-only",
+      effort: "high",
+      tier: "S",
+      score: 91,
+    });
+    expect(selLongAxis.reason).not.toBe("no_eligible_model");
   });
 
   it("lists overlay short codes and axis names in the Available capabilities hint", async () => {

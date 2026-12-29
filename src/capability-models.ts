@@ -372,32 +372,42 @@ export function createCapabilityModelsResponse(
         .flatMap((entry) => {
           // Published row first (no `effort`), then one row per supported
           // measured effort; `--tier` applies to each row independently.
-          const rows: CapabilityModelRecord[] = [];
+          const rows: Array<{
+            baseId: string;
+            row: CapabilityModelRecord;
+          }> = [];
           const rating = entry.model.ratings[capability];
           if (
             rating &&
             (options.minTier === undefined ||
               meetsTier(rating.tier, options.minTier))
           ) {
-            rows.push(
-              buildCapabilityModelRecord(
+            rows.push({
+              baseId: entry.id,
+              row: buildCapabilityModelRecord(
                 entry,
                 provider,
                 capability,
                 bands,
                 selection.costBands,
               ),
-            );
+            });
           }
+          const supportedEfforts =
+            entry.efforts ??
+            (entry.effortIds
+              ? (Object.keys(entry.effortIds) as Effort[])
+              : undefined);
           const measured = measuredEffortMeasurements(
             entry.model,
             capability,
-            entry.efforts,
+            supportedEfforts,
             options.minTier,
           );
           for (const measurement of measured) {
-            rows.push(
-              buildCapabilityModelRecord(
+            rows.push({
+              baseId: entry.id,
+              row: buildCapabilityModelRecord(
                 entry,
                 provider,
                 capability,
@@ -405,16 +415,20 @@ export function createCapabilityModelsResponse(
                 selection.costBands,
                 measurement,
               ),
-            );
+            });
           }
           return rows;
         }),
     )
     .sort(
       (left, right) =>
-        compareModelIdentity(left, right) ||
-        compareRowEffort(left.effort, right.effort),
-    );
+        left.row.provider.localeCompare(right.row.provider) ||
+        (left.row.accountKey ?? "").localeCompare(right.row.accountKey ?? "") ||
+        left.baseId.localeCompare(right.baseId) ||
+        compareRowEffort(left.row.effort, right.row.effort) ||
+        compareModelIdentity(left.row, right.row),
+    )
+    .map(({ row }) => row);
 
   const unmatchedWindowIds = providers.flatMap((provider) =>
     unmatchedModelWindowIds(provider, resolvedModels),
@@ -488,10 +502,14 @@ export function buildCapabilityModelRecord(
   const band: QuotaBand = accountExhausted
     ? "exhausted"
     : classifyQuotaBand(provider.state, effective, bands);
+  const launchId =
+    (measurement !== undefined
+      ? entry.effortIds?.[measurement.effort]
+      : undefined) ?? entry.id;
   return {
     provider: entry.provider,
     ...(provider.accountKey ? { accountKey: provider.accountKey } : {}),
-    id: entry.id,
+    id: launchId,
     slug: entry.slug,
     label: entry.label,
     capability,

@@ -218,6 +218,61 @@ describe("config.json dispatch fields", () => {
     writeFileSync(file, JSON.stringify(raw));
     expect(() => loadModelRunwayConfig(file)).toThrow(message);
   });
+
+  describe("effortIds model override", () => {
+    const writeOverride = (override: Record<string, unknown>) => {
+      const file = join(tempDir(), "config.json");
+      writeFileSync(
+        file,
+        JSON.stringify({
+          capabilities: {
+            modelOverrides: [
+              { provider: "claude", slug: "anthropic/m", ...override },
+            ],
+          },
+        }),
+      );
+      return file;
+    };
+
+    it("accepts effortIds with omitted efforts or efforts: [] and validates them", () => {
+      for (const efforts of [undefined, []]) {
+        const config = loadModelRunwayConfig(
+          writeOverride({
+            effortIds: { medium: "m-launch-med", high: "m-launch-high" },
+            ...(efforts !== undefined ? { efforts } : {}),
+          }),
+        );
+        expect(config.capabilities.modelOverrides?.[0]?.effortIds).toEqual({
+          medium: "m-launch-med",
+          high: "m-launch-high",
+        });
+      }
+    });
+
+    it.each([
+      [
+        { effortIds: { medium: "m1" }, efforts: ["low"] },
+        /efforts.*effortIds|effortIds.*efforts/,
+      ],
+      [{ effortIds: {} }, /effortIds/],
+      [{ effortIds: { bogus: "m1" } }, /effortIds.*bogus|bogus/],
+      [{ effortIds: { medium: "" } }, /effortIds/],
+      [{ effortIds: { medium: "   " } }, /effortIds/],
+      [{ effortIds: { medium: 7 } }, /effortIds/],
+      [{ effortIds: ["medium"] }, /effortIds/],
+      [{ effortIds: { low: "same-id", high: "same-id" } }, /effortIds|same-id/],
+    ])("rejects invalid effortIds override %#", (override, message) => {
+      try {
+        loadModelRunwayConfig(writeOverride(override));
+        throw new Error("expected loadModelRunwayConfig to throw");
+      } catch (error) {
+        expect(error).toBeInstanceOf(Error);
+        expect((error as { code?: string }).code).toBe("VALIDATION_ERROR");
+        expect((error as Error).message).toMatch(message);
+      }
+    });
+  });
 });
 
 describe("findRejection", () => {

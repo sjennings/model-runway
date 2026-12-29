@@ -22,12 +22,15 @@ import {
 import type { Discovery } from "./discovery.js";
 import {
   DEFAULT_EFFORT_POLICY,
+  EFFORT_LADDER,
+  orderEfforts,
   snapEffort,
   targetEffortFor,
   type Effort,
   type EffortPolicy,
 } from "./effort.js";
 import { CliError } from "./errors.js";
+import { isEffortSupported } from "./overlays.js";
 import {
   getActiveProviderManifests,
   type ProviderManifest,
@@ -35,6 +38,7 @@ import {
 import type { Rejection } from "./rejections.js";
 import {
   type CapabilitiesCatalog,
+  type CapabilityModel,
   type CapabilityModelRecord,
   type CapabilityTier,
   type EffectiveAvailability,
@@ -102,7 +106,7 @@ export type SelectModelOptions = {
    * excluded as `not_listed` with that reason. Omit to skip the check.
    */
   orcaUnlisted?: ReadonlyMap<string, string>;
-  /** Loaded overlay sources to report in the response (metadata only until per-effort selection). */
+  /** Loaded overlay sources to report in the response. */
   overlays?: readonly OverlaySourceSummary[];
 };
 
@@ -190,18 +194,64 @@ export function selectModel(
   };
 
   // Stage 1: Capability candidate set expanded across provider lanes.
+  // Entries are processed in slug/id order so results never depend on input order.
   const gated: {
     candidate: CapabilityModelRecord;
     gateScope?: EffectiveAvailability;
     launchCause?: SelectExcludedCause;
     launchReason?: string;
-  }[] = providers.flatMap((provider) =>
-    resolvedModels
+    reportEffort: boolean;
+  }[] = [];
+  const notMeasuredExcluded: SelectExcludedCandidate[] = [];
+
+  for (const provider of providers) {
+    const laneEntries = resolvedModels
       .filter((entry) => {
         if (entry.provider !== provider.provider) return false;
-        return entry.model.ratings[capability] !== undefined;
+        return (
+          entry.model.ratings[capability] !== undefined ||
+          hasMeasuredRating(entry.model, capability)
+        );
       })
-      .map((entry) => {
+      .slice()
+      .sort(
+        (left, right) =>
+          compareOrdinal(left.slug, right.slug) ||
+          compareOrdinal(left.id, right.id),
+      );
+
+    for (const entry of laneEntries) {
+      const offered = discovery?.get(entry.provider)?.models;
+      const effortIds = entry.effortIds;
+      const effortIdsEfforts = effortIds
+        ? orderEfforts(
+            (Object.keys(effortIds) as Effort[]).filter(
+              (effort) => effortIds[effort] !== undefined,
+            ),
+          )
+        : undefined;
+      const configuredEfforts =
+        entry.efforts ??
+        (effortIdsEfforts !== undefined ? effortIdsEfforts : undefined);
+      const supportedEfforts =
+        configuredEfforts ?? offered?.get(entry.id)?.efforts;
+      const measuredEffortsOnAxis = (
+        Object.keys(entry.model.effortRatings ?? {}) as Effort[]
+      ).filter(
+        (effort) =>
+          entry.model.effortRatings?.[effort]?.[capability] !== undefined,
+      );
+      const hasMeasuredOnAxis = measuredEffortsOnAxis.length > 0;
+      const modelRecommended =
+        entry.model.recommendedEfforts?.[capability] ??
+        entry.model.recommendedDefaultEffort;
+      const desiredEffort =
+        options.effort ??
+        (hasExplicitEffortPolicy
+          ? targetEffort
+          : (modelRecommended ?? targetEffort));
+
+      const buildPublishedCandidate = (): CapabilityModelRecord => {
         const candidate = buildCapabilityModelRecord(
           entry,
           provider,
@@ -209,18 +259,8 @@ export function selectModel(
           bands,
           selection.costBands,
         );
-        const offered = discovery?.get(entry.provider)?.models;
-        const modelRecommended =
-          entry.model.recommendedEfforts?.[capability] ??
-          entry.model.recommendedDefaultEffort;
-        const desiredEffort =
-          options.effort ??
-          (hasExplicitEffortPolicy
-            ? targetEffort
-            : (modelRecommended ?? targetEffort));
-        const efforts = entry.efforts ?? offered?.get(entry.id)?.efforts;
-        if (efforts !== undefined) {
-          candidate.effort = snapEffort(desiredEffort, efforts);
+        if (supportedEfforts !== undefined) {
+          candidate.effort = snapEffort(desiredEffort, supportedEfforts);
         } else if (
           options.effort === undefined &&
           !hasExplicitEffortPolicy &&
@@ -228,33 +268,179 @@ export function selectModel(
         ) {
           candidate.effort = modelRecommended;
         }
-        const orcaReason = orcaUnlisted?.get(`${entry.provider}\0${entry.id}`);
+        if (effortIds && effortIdsEfforts && effortIdsEfforts.length > 0) {
+          const key =
+            candidate.effort !== undefined &&
+            candidate.effort !== null &&
+            effortIds[candidate.effort] !== undefined
+              ? candidate.effort
+              : (snapEffort(desiredEffort, effortIdsEfforts) ??
+                effortIdsEfforts[0]!);
+          candidate.effort = key;
+          candidate.id = effortIds[key]!;
+        }
+        return candidate;
+      };
+
+      const buildMeasuredCandidate = (
+        effort: Effort,
+      ): CapabilityModelRecord => {
+        const rating = entry.model.effortRatings![effort]![capability]!;
+        const taskCost =
+          entry.model.effortAxisTaskCosts?.[effort]?.[capability];
+        return buildCapabilityModelRecord(
+          entry,
+          provider,
+          capability,
+          bands,
+          selection.costBands,
+          {
+            effort,
+            rating,
+            ...(taskCost !== undefined ? { averageTaskCost: taskCost } : {}),
+          },
+        );
+      };
+
+      const launchEffortFor = (target: Effort): Effort => {
+        const snapped =
+          supportedEfforts !== undefined
+            ? snapEffort(target, supportedEfforts)
+            : target;
+        return snapped ?? target;
+      };
+
+      const built: Array<{
+        candidate: CapabilityModelRecord;
+        measured: boolean;
+      }> = [];
+      let notMeasured = false;
+
+      if (options.effort !== undefined) {
+        // REQ-13: measured rating at the launch effort, else published rating.
+        const launchEffort = launchEffortFor(options.effort);
+        if (
+          isEffortSupported(launchEffort, supportedEfforts) &&
+          entry.model.effortRatings?.[launchEffort]?.[capability] !== undefined
+        ) {
+          built.push({
+            candidate: buildMeasuredCandidate(launchEffort),
+            measured: true,
+          });
+        } else if (entry.model.ratings[capability] !== undefined) {
+          built.push({
+            candidate: buildPublishedCandidate(),
+            measured: false,
+          });
+        } else if (hasMeasuredOnAxis) {
+          notMeasured = true;
+        }
+      } else if (hasExplicitEffortPolicy) {
+        // REQ-14: like REQ-13; without a published rating on the axis, fall back
+        // to the measured effort nearest the policy target by snapEffort.
+        const launchEffort = launchEffortFor(targetEffort);
+        if (
+          isEffortSupported(launchEffort, supportedEfforts) &&
+          entry.model.effortRatings?.[launchEffort]?.[capability] !== undefined
+        ) {
+          built.push({
+            candidate: buildMeasuredCandidate(launchEffort),
+            measured: true,
+          });
+        } else if (entry.model.ratings[capability] !== undefined) {
+          built.push({
+            candidate: buildPublishedCandidate(),
+            measured: false,
+          });
+        } else {
+          const supportedMeasured = orderEfforts(
+            measuredEffortsOnAxis.filter((effort) =>
+              isEffortSupported(effort, supportedEfforts),
+            ),
+          );
+          const nearest = snapEffort(targetEffort, supportedMeasured);
+          if (nearest !== null) {
+            built.push({
+              candidate: buildMeasuredCandidate(nearest),
+              measured: true,
+            });
+          } else if (hasMeasuredOnAxis) {
+            notMeasured = true;
+          }
+        }
+      } else {
+        // REQ-11: each supported measured effort is its own candidate, plus the
+        // published candidate unless its launch effort was measured (Ruling 2).
+        const measuredEfforts = orderEfforts(
+          measuredEffortsOnAxis.filter((effort) =>
+            isEffortSupported(effort, supportedEfforts),
+          ),
+        );
+        for (const effort of measuredEfforts) {
+          built.push({
+            candidate: buildMeasuredCandidate(effort),
+            measured: true,
+          });
+        }
+        if (entry.model.ratings[capability] !== undefined) {
+          const published = buildPublishedCandidate();
+          const publishedLaunchEffort = published.effort ?? targetEffort;
+          const replaced =
+            publishedLaunchEffort !== null &&
+            measuredEfforts.includes(publishedLaunchEffort);
+          if (!replaced) {
+            built.push({ candidate: published, measured: false });
+          }
+        } else if (built.length === 0 && hasMeasuredOnAxis) {
+          // Ruling 4: measurements on axis but none usable and no published.
+          notMeasured = true;
+        }
+      }
+
+      if (notMeasured) {
+        notMeasuredExcluded.push({
+          provider: entry.provider,
+          ...(provider.accountKey ? { accountKey: provider.accountKey } : {}),
+          id: entry.id,
+          cause: "not_measured",
+        });
+      }
+
+      const reportEffort =
+        built.length > 1 || built.some((item) => item.measured);
+      for (const { candidate } of built) {
+        const orcaReason = orcaUnlisted?.get(
+          `${entry.provider}\0${candidate.id}`,
+        );
         const launchCause: SelectExcludedCause | undefined = rejected.has(
-          `${entry.provider}\0${entry.id}`,
+          `${entry.provider}\0${candidate.id}`,
         )
           ? "rejected"
           : orcaReason !== undefined
             ? "not_listed"
-            : offered !== undefined && !offered.has(entry.id)
+            : offered !== undefined && !offered.has(candidate.id)
               ? "not_offered"
               : undefined;
         const gateScope = candidate.effective ?? accountScope(provider);
-        return {
+        gated.push({
           candidate,
           ...(gateScope ? { gateScope } : {}),
           ...(launchCause ? { launchCause } : {}),
           ...(launchCause === "not_listed" && orcaReason !== undefined
             ? { launchReason: orcaReason }
             : {}),
-        };
-      }),
-  );
+          reportEffort,
+        });
+      }
+    }
+  }
 
   // Stage 2: Health & completion-risk gate.
   const withCause = gated.map(
-    ({ candidate, gateScope, launchCause, launchReason }) => ({
+    ({ candidate, gateScope, launchCause, launchReason, reportEffort }) => ({
       candidate,
       launchReason,
+      reportEffort,
       healthCause:
         launchCause ??
         completionRiskCause(
@@ -265,6 +451,9 @@ export function selectModel(
           allowStale,
         ),
     }),
+  );
+  const effortReportedRecords = new Set(
+    withCause.filter((item) => item.reportEffort).map((item) => item.candidate),
   );
   const stage2Survivors = withCause
     .filter(({ healthCause }) => healthCause === undefined)
@@ -309,7 +498,12 @@ export function selectModel(
 
   const tierRelaxed = allowDowngrade && primarySurvivors.length === 0;
   const excluded: SelectExcludedCandidate[] = [];
-  for (const { candidate, healthCause, launchReason } of withCause) {
+  for (const {
+    candidate,
+    healthCause,
+    launchReason,
+    reportEffort,
+  } of withCause) {
     const cause: SelectExcludedCause | undefined =
       !meetsTier(candidate.tier, options.minTier) && !tierRelaxed
         ? "below_tier"
@@ -321,12 +515,14 @@ export function selectModel(
         ? { accountKey: candidate.accountKey }
         : {}),
       id: candidate.id,
+      ...(reportEffort ? { effort: candidate.effort ?? targetEffort } : {}),
       cause,
       ...(cause === "not_listed" && launchReason !== undefined
         ? { reason: launchReason }
         : {}),
     });
   }
+  for (const row of notMeasuredExcluded) excluded.push(row);
   if (options.unprobedScope) {
     const probed = new Set(
       quota.providers.map((provider) => provider.provider),
@@ -334,9 +530,15 @@ export function selectModel(
     const scope = new Set(options.unprobedScope);
     for (const entry of resolvedModels) {
       if (!scope.has(entry.provider) || probed.has(entry.provider)) continue;
-      const rating = entry.model.ratings[capability];
-      if (!rating) continue;
-      if (meetsTier(rating.tier, options.minTier)) continue;
+      const tiers: CapabilityTier[] = [];
+      const published = entry.model.ratings[capability];
+      if (published) tiers.push(published.tier);
+      for (const byAxis of Object.values(entry.model.effortRatings ?? {})) {
+        const measured = byAxis?.[capability];
+        if (measured) tiers.push(measured.tier);
+      }
+      if (tiers.length === 0) continue;
+      if (tiers.some((tier) => meetsTier(tier, options.minTier))) continue;
       excluded.push({
         provider: entry.provider,
         id: entry.id,
@@ -433,14 +635,20 @@ export function selectModel(
       const representative =
         primaryByScope.get(key) ?? downgradedByScope.get(key)!;
       if (candidate === representative) continue;
+      const rowHasEffort = effortReportedRecords.has(candidate);
+      const reasonHasEffort =
+        rowHasEffort || effortReportedRecords.has(representative);
       excluded.push({
         provider: candidate.provider,
         ...(candidate.accountKey !== undefined
           ? { accountKey: candidate.accountKey }
           : {}),
         id: candidate.id,
+        ...(rowHasEffort ? { effort: candidate.effort ?? targetEffort } : {}),
         cause: "shared_scope",
-        reason: `Quota scope represented by ${representative.id}`,
+        reason: reasonHasEffort
+          ? `Quota scope represented by ${representative.id} at effort ${representative.effort ?? targetEffort}`
+          : `Quota scope represented by ${representative.id}`,
       });
     }
     excluded.sort(compareOrdinalIdentity);
@@ -502,6 +710,24 @@ function completionRiskCause(
   return undefined;
 }
 
+function pickBestCandidate(
+  group: readonly CapabilityModelRecord[],
+  compare: (
+    key: CostKey | undefined,
+    left: CapabilityModelRecord,
+    right: CapabilityModelRecord,
+  ) => number,
+): CapabilityModelRecord {
+  // Cost measure is chosen from this group only (slice 1 cost-measure rule).
+  const key = costKeyFor(group);
+  let best = group[0]!;
+  for (let index = 1; index < group.length; index += 1) {
+    const candidate = group[index]!;
+    if (compare(key, candidate, best) < 0) best = candidate;
+  }
+  return best;
+}
+
 function dedupeSharedScopes(
   candidates: readonly CapabilityModelRecord[],
   compare: (
@@ -510,28 +736,47 @@ function dedupeSharedScopes(
     right: CapabilityModelRecord,
   ) => number = compareScopeRepresentative,
 ): Map<string, CapabilityModelRecord> {
-  const byScope = new Map<string, CapabilityModelRecord[]>();
+  // First reduce each model's efforts within a quota scope using a cost measure
+  // chosen from that model's efforts alone (REQ-12, Ruling 5). Then compare the
+  // surviving per-model representatives across models in each quota scope.
+  const byModelInScope = new Map<string, CapabilityModelRecord[]>();
   for (const candidate of candidates) {
-    const scopeKey = sharedScopeKey(candidate);
-    const group = byScope.get(scopeKey);
+    const modelKey = `${sharedScopeKey(candidate)}\0${candidate.slug}`;
+    const group = byModelInScope.get(modelKey);
     if (group) group.push(candidate);
-    else byScope.set(scopeKey, [candidate]);
+    else byModelInScope.set(modelKey, [candidate]);
   }
+
+  const byScope = new Map<string, CapabilityModelRecord[]>();
+  for (const group of byModelInScope.values()) {
+    const modelWinner = pickBestCandidate(group, compare);
+    const scopeKey = sharedScopeKey(modelWinner);
+    const scopeGroup = byScope.get(scopeKey);
+    if (scopeGroup) scopeGroup.push(modelWinner);
+    else byScope.set(scopeKey, [modelWinner]);
+  }
+
   const bestByScope = new Map<string, CapabilityModelRecord>();
   for (const [scopeKey, group] of byScope) {
-    const key = costKeyFor(group);
-    let best = group[0]!;
-    for (let index = 1; index < group.length; index += 1) {
-      const candidate = group[index]!;
-      if (compare(key, candidate, best) < 0) best = candidate;
-    }
-    bestByScope.set(scopeKey, best);
+    bestByScope.set(scopeKey, pickBestCandidate(group, compare));
   }
   return bestByScope;
 }
 
+function hasMeasuredRating(
+  model: CapabilityModel,
+  capability: string,
+): boolean {
+  for (const byAxis of Object.values(model.effortRatings ?? {})) {
+    if (byAxis?.[capability] !== undefined) return true;
+  }
+  return false;
+}
+
 function sharedScopeKey(candidate: CapabilityModelRecord): string {
-  const scope = candidate.effective?.scope ?? `unjoined:${candidate.id}`;
+  // Unjoined efforts of one model share one scope even when effortIds gives each
+  // effort a distinct launch ID (Ruling 7).
+  const scope = candidate.effective?.scope ?? `unjoined:${candidate.slug}`;
   return `${candidate.provider}\0${candidate.accountKey ?? ""}\0${scope}`;
 }
 
@@ -691,6 +936,15 @@ function compareCostAsc(
   return 0;
 }
 
+function compareEffortAsc(
+  left: Effort | null | undefined,
+  right: Effort | null | undefined,
+): number {
+  const rank = (effort: Effort | null | undefined): number =>
+    effort == null ? -1 : EFFORT_LADDER.indexOf(effort);
+  return rank(left) - rank(right);
+}
+
 function compareScopeRepresentative(
   key: CostKey | undefined,
   left: CapabilityModelRecord,
@@ -699,6 +953,7 @@ function compareScopeRepresentative(
   return (
     compareCostAsc(key, left, right) ||
     compareCapabilityDesc(left, right) ||
+    compareEffortAsc(left.effort, right.effort) ||
     compareOrdinal(left.id, right.id)
   );
 }
@@ -712,6 +967,7 @@ function compareDowngradeScopeRepresentative(
   return (
     compareCapabilityDesc(left, right) ||
     compareCostAsc(key, left, right) ||
+    compareEffortAsc(left.effort, right.effort) ||
     compareOrdinal(left.id, right.id)
   );
 }
@@ -726,6 +982,7 @@ function compareFallbackOrder(
     quotaBandRank(left.band) - quotaBandRank(right.band) ||
     compareCostAsc(key, left, right) ||
     compareCapabilityDesc(left, right) ||
+    compareEffortAsc(left.effort, right.effort) ||
     compareOrdinalIdentity(left, right)
   );
 }
@@ -740,18 +997,30 @@ function compareDowngradeFallbackOrder(
     runwayTierOf(left) - runwayTierOf(right) ||
     quotaBandRank(left.band) - quotaBandRank(right.band) ||
     compareCostAsc(key, left, right) ||
+    compareEffortAsc(left.effort, right.effort) ||
     compareOrdinalIdentity(left, right)
   );
 }
 
 function compareOrdinalIdentity(
-  left: { provider: string; accountKey?: string; id: string },
-  right: { provider: string; accountKey?: string; id: string },
+  left: {
+    provider: string;
+    accountKey?: string;
+    id: string;
+    effort?: Effort | null;
+  },
+  right: {
+    provider: string;
+    accountKey?: string;
+    id: string;
+    effort?: Effort | null;
+  },
 ): number {
   return (
     compareOrdinal(left.provider, right.provider) ||
     compareOrdinal(left.accountKey ?? "", right.accountKey ?? "") ||
-    compareOrdinal(left.id, right.id)
+    compareOrdinal(left.id, right.id) ||
+    compareEffortAsc(left.effort, right.effort)
   );
 }
 

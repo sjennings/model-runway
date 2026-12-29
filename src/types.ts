@@ -701,6 +701,7 @@ export type SelectExcludedCause =
   | "rejected"
   | "not_offered"
   | "not_listed"
+  | "not_measured"
   | "shared_scope";
 
 export type SelectExcludedCandidate = {
@@ -709,6 +710,8 @@ export type SelectExcludedCandidate = {
   accountKey?: string;
   id: string;
   cause: SelectExcludedCause;
+  /** Effort this candidate would launch at, when a model has several effort rows. */
+  effort?: Effort | null;
   /** Details for `not_listed` and `shared_scope` exclusions. */
   reason?: string;
 };

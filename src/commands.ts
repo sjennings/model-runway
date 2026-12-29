@@ -23,7 +23,9 @@ import {
   createCapabilityModelsResponse,
 } from "./capability-models.js";
 import { loadModelRunwayConfig, type ModelRunwayConfig } from "./config.js";
+import type { Effort } from "./effort.js";
 import {
+  isEffortSupported,
   loadOverlays,
   mergeOverlaysIntoCatalog,
   resolveOverlayCapabilityAxis,
@@ -615,14 +617,38 @@ export async function selectCommand(
   // capability whose provider lane was probed. Each needed Orca agent is
   // queried once; a failed query fails open.
   const probed = new Set(quota.providers.map((provider) => provider.provider));
+  const orcaCandidateIds = new Map<
+    string,
+    { provider: ProviderId; id: string }
+  >();
+  for (const entry of resolvedModels) {
+    if (!probed.has(entry.provider)) continue;
+    const hasPublished = entry.model.ratings[capability] !== undefined;
+    const supportedEfforts =
+      entry.efforts ??
+      (entry.effortIds
+        ? (Object.keys(entry.effortIds) as Effort[])
+        : undefined);
+    const hasSupportedMeasured = (
+      Object.keys(entry.model.effortRatings ?? {}) as Effort[]
+    ).some(
+      (effort) =>
+        entry.model.effortRatings?.[effort]?.[capability] !== undefined &&
+        isEffortSupported(effort, supportedEfforts),
+    );
+    if (!hasPublished && !hasSupportedMeasured) continue;
+    const launchIds = entry.effortIds
+      ? Object.values(entry.effortIds)
+      : [entry.id];
+    for (const id of launchIds) {
+      orcaCandidateIds.set(`${entry.provider}\0${id}`, {
+        provider: entry.provider,
+        id,
+      });
+    }
+  }
   const orcaCheck = await checkOrcaLaunchable({
-    models: resolvedModels
-      .filter(
-        (entry) =>
-          probed.has(entry.provider) &&
-          entry.model.ratings[capability] !== undefined,
-      )
-      .map((entry) => ({ provider: entry.provider, id: entry.id })),
+    models: [...orcaCandidateIds.values()],
     settings: {
       ...config.orcaModels,
       enabled:

@@ -879,12 +879,16 @@ export function renderSelectToon(
     const withAccount = response.excluded.some(
       (row) => row.accountKey !== undefined,
     );
+    const withEffort = response.excluded.some(
+      (row) => row.effort !== undefined && row.effort !== null,
+    );
     blocks.push(
       encode({
         excluded: response.excluded.map((row) => ({
           provider: row.provider,
           ...(withAccount ? { accountKey: row.accountKey ?? NONE } : {}),
           id: row.id,
+          ...(withEffort ? { effort: row.effort ?? UNKNOWN } : {}),
           cause: row.cause,
           ...(row.reason !== undefined ? { reason: row.reason } : {}),
         })),

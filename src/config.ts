@@ -67,6 +67,8 @@ export type CapabilityModelOverride = {
   costTier?: CostTier;
   /** Optional supported efforts override. */
   efforts?: Effort[];
+  /** Optional per-effort launch model IDs; its keys are the supported efforts. */
+  effortIds?: Partial<Record<Effort, string>>;
 };
 
 export type UserCapabilitiesConfig = {
@@ -483,6 +485,12 @@ function validateModelOverride(
     raw.efforts === undefined
       ? undefined
       : validateEffortsArray(raw.efforts, `${field}.efforts`, sourcePath);
+  const effortIds = validateEffortIds(
+    raw.effortIds,
+    efforts,
+    `${field}.effortIds`,
+    sourcePath,
+  );
   return {
     provider,
     slug,
@@ -493,7 +501,69 @@ function validateModelOverride(
     ...(averageTaskCost !== undefined ? { averageTaskCost } : {}),
     ...(costTier !== undefined ? { costTier } : {}),
     ...(efforts !== undefined ? { efforts } : {}),
+    ...(effortIds !== undefined ? { effortIds } : {}),
   };
+}
+
+function validateEffortIds(
+  raw: unknown,
+  efforts: readonly Effort[] | undefined,
+  field: string,
+  sourcePath?: string,
+): Partial<Record<Effort, string>> | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlainObject(raw)) {
+    throw validationError(
+      sourcePath,
+      `\`${field}\` must be an object mapping effort names to launch model IDs`,
+    );
+  }
+  if (efforts !== undefined && efforts.length > 0) {
+    throw validationError(
+      sourcePath,
+      `\`${field}\` cannot be combined with a non-empty \`${field.replace(/\.effortIds$/, ".efforts")}\` list`,
+    );
+  }
+  const entries = Object.entries(raw);
+  if (entries.length === 0) {
+    throw validationError(
+      sourcePath,
+      `\`${field}\` must not be an empty object`,
+    );
+  }
+  const result: Partial<Record<Effort, string>> = {};
+  const seenIds = new Set<string>();
+  for (const [key, value] of entries) {
+    const effort = parseEffort(key);
+    if (effort === undefined) {
+      throw validationError(
+        sourcePath,
+        `\`${field}.${key}\` effort name must be one of none, minimal, low, medium, high, xhigh, max`,
+      );
+    }
+    if (result[effort] !== undefined) {
+      throw validationError(
+        sourcePath,
+        `\`${field}\` names effort ${effort} more than once`,
+      );
+    }
+    if (typeof value !== "string" || !value.trim()) {
+      throw validationError(
+        sourcePath,
+        `\`${field}.${key}\` must be a non-empty launch model ID`,
+      );
+    }
+    const launchId = value.trim();
+    if (seenIds.has(launchId)) {
+      throw validationError(
+        sourcePath,
+        `\`${field}\` uses launch model ID ${launchId} more than once`,
+      );
+    }
+    seenIds.add(launchId);
+    result[effort] = launchId;
+  }
+  return result;
 }
 
 function validateEffortsArray(
