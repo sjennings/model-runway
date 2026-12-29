@@ -31,6 +31,7 @@ import {
 } from "./effort.js";
 import { CliError } from "./errors.js";
 import { isEffortSupported } from "./overlays.js";
+import { computeSupersededBy } from "./supersession.js";
 import {
   getActiveProviderManifests,
   type ProviderManifest,
@@ -133,6 +134,7 @@ export function selectModel(
       manifests,
       options.capabilitiesConfig,
     );
+  const supersededByMap = computeSupersededBy(resolvedModels);
 
   if (
     options.minRunwaySeconds !== undefined &&
@@ -280,6 +282,7 @@ export function selectModel(
           selection.costBands,
           undefined,
           launchId,
+          supersededByMap.get(entry),
         );
         if (publishedEffort !== undefined) candidate.effort = publishedEffort;
         return candidate;
@@ -302,6 +305,8 @@ export function selectModel(
             rating,
             ...(taskCost !== undefined ? { averageTaskCost: taskCost } : {}),
           },
+          undefined,
+          supersededByMap.get(entry),
         );
       };
 
@@ -473,13 +478,16 @@ export function selectModel(
   if (primarySurvivors.length > 0) {
     survivors = primarySurvivors;
   } else if (allowDowngrade && stage2Survivors.length > 0) {
-    // Stale lanes rank below fresh ones: draw the downgraded pick from the
-    // highest tier (and highest score within that tier) among fresh survivors,
-    // using stale survivors only when no fresh one exists.
-    const fresh = stage2Survivors.filter(
-      (candidate) => !isStaleLane(candidate.state),
+    // Superseded F models come after every S-C model, stale or fresh: choose
+    // among S-C survivors first (falling back to F only when no S-C model
+    // exists), then keep the existing fresh-before-stale preference within
+    // that pool for highest tier and highest score.
+    const current = stage2Survivors.filter(
+      (candidate) => candidate.tier !== "F",
     );
-    const pickFrom = fresh.length > 0 ? fresh : stage2Survivors;
+    const tierPool = current.length > 0 ? current : stage2Survivors;
+    const fresh = tierPool.filter((candidate) => !isStaleLane(candidate.state));
+    const pickFrom = fresh.length > 0 ? fresh : tierPool;
     const maxTier = Math.max(
       ...pickFrom.map((candidate) => tierRank(candidate.tier)),
     );
@@ -541,12 +549,16 @@ export function selectModel(
         if (measured) tiers.push(measured.tier);
       }
       if (tiers.length === 0) continue;
-      if (tiers.some((tier) => meetsTier(tier, options.minTier))) continue;
-      excluded.push({
-        provider: entry.provider,
-        id: entry.id,
-        cause: "below_tier",
-      });
+      if (
+        supersededByMap.has(entry) ||
+        !tiers.some((tier) => meetsTier(tier, options.minTier))
+      ) {
+        excluded.push({
+          provider: entry.provider,
+          id: entry.id,
+          cause: "below_tier",
+        });
+      }
     }
   }
   if (survivors.length === 0) {

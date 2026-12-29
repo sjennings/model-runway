@@ -476,6 +476,12 @@ export type ModelReference = {
 /** Capability tier from Prime Radiant `capabilities.md` (`S` highest .. `C` lowest). */
 export type CapabilityTier = "S" | "A" | "B" | "C";
 
+/**
+ * Effective tier on a `models`/`select` output row. `F` is output-only (below
+ * `C`) for superseded model versions and is never a valid input tier.
+ */
+export type EffectiveCapabilityTier = CapabilityTier | "F";
+
 /** A model's rating on one capability axis from `capabilities.md`. */
 export type CapabilityRating = {
   tier: CapabilityTier;
@@ -607,16 +613,23 @@ export type CapabilityModelRecord = {
   slug: string;
   label: string;
   capability: string;
-  /** Capability tier on `capability` (`S`, `A`, `B`, `C`). */
-  tier: CapabilityTier;
+  /**
+   * Effective capability tier on `capability` (`S`, `A`, `B`, `C`, or `F` for a
+   * superseded model version).
+   */
+  tier: EffectiveCapabilityTier;
   /** True when the rating carries a `*` provisional marker in `capabilities.md`. */
   provisional: boolean;
+  /** Present only on superseded rows: the slug of the newest version superseding it. */
+  supersededBy?: string;
+  /** Present only on superseded rows: the source tier before demotion to `F`. */
+  publishedTier?: CapabilityTier;
   /** Exact Beta-IRT score on `capability` when reported (Section 1, or overall index for `global`). */
   score?: number;
   /** Overall Beta-IRT index (`overall:T(N)` from Section 3); absent on overlay-only models. */
   overallScore?: number;
-  /** Overall tier (`overall:T(N)` from Section 3); absent on overlay-only models. */
-  overallTier?: CapabilityTier;
+  /** Overall tier (`overall:T(N)` from Section 3, `F` when superseded); absent on overlay-only models. */
+  overallTier?: EffectiveCapabilityTier;
   /** Open-weights indicator from `capabilities.md`; absent on overlay-only models. */
   openWeights?: boolean;
   averageTaskCost?: number;

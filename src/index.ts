@@ -81,6 +81,14 @@ export {
 export { compareModelsByRunway } from "./models.js";
 export { selectModel, type SelectModelOptions } from "./select.js";
 export {
+  compareModelVersions,
+  compareReleaseDates,
+  computeSupersededBy,
+  parseModelFamilyVersion,
+  type ModelFamilyVersion,
+  type ModelVersion,
+} from "./supersession.js";
+export {
   COST_TIERS,
   DEFAULT_COST_BANDS,
   blendedPrice,
