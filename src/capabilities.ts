@@ -7,6 +7,7 @@ import type {
 } from "./config.js";
 import { orderEfforts, parseEffort, type Effort } from "./effort.js";
 import { CliError } from "./errors.js";
+import { computeSupersededBy } from "./supersession.js";
 import {
   ensurePrivateParent,
   readUntracedJsonFile,
@@ -25,6 +26,7 @@ import type {
   CapabilityModel,
   CapabilityRating,
   CapabilityTier,
+  EffectiveCapabilityTier,
   ProviderId,
 } from "./types.js";
 
@@ -46,11 +48,12 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export const CAPABILITY_TIERS = ["S", "A", "B", "C"] as const;
 
-const TIER_RANKS: Readonly<Record<CapabilityTier, number>> = {
+const TIER_RANKS: Readonly<Record<EffectiveCapabilityTier, number>> = {
   S: 3,
   A: 2,
   B: 1,
   C: 0,
+  F: -1,
 };
 
 /** Short codes from `capabilities.md` Section 3 mapped to Section 1 canonical axis IDs. */
@@ -93,14 +96,17 @@ export function parseCapabilityTier(
   return isCapabilityTier(upper) ? upper : undefined;
 }
 
-/** Numeric rank for tier comparison (`S` = 3 > `A` = 2 > `B` = 1 > `C` = 0). */
-export function tierRank(tier: CapabilityTier): number {
+/**
+ * Numeric rank for tier comparison (`S` = 3 > `A` = 2 > `B` = 1 > `C` = 0 > `F`
+ * = -1, where output-only `F` meets no input tier).
+ */
+export function tierRank(tier: EffectiveCapabilityTier): number {
   return TIER_RANKS[tier];
 }
 
 /** True when `tier` meets or exceeds `minTier`. */
 export function meetsTier(
-  tier: CapabilityTier,
+  tier: EffectiveCapabilityTier,
   minTier: CapabilityTier,
 ): boolean {
   return tierRank(tier) >= tierRank(minTier);
@@ -116,9 +122,10 @@ export function normalizeCapabilityAxis(axis: string): string {
 
 /** Format a rating's tier with optional provisional marker (e.g. `S` or `S*`). */
 export function formatTier(
-  tier: CapabilityTier,
+  tier: EffectiveCapabilityTier,
   provisional?: boolean,
 ): string {
+  if (tier === "F") return "F";
   return provisional ? `${tier}*` : tier;
 }
 
@@ -914,6 +921,7 @@ export function capabilityProvidersFor(
   minTier?: CapabilityTier,
 ): ProviderId[] {
   const axis = normalizeCapabilityAxis(capability);
+  const supersededByMap = computeSupersededBy(resolvedModels);
   const present = new Set<ProviderId>();
   for (const entry of resolvedModels) {
     const tiers: CapabilityTier[] = [];
@@ -924,11 +932,10 @@ export function capabilityProvidersFor(
       if (measured) tiers.push(measured.tier);
     }
     if (tiers.length === 0) continue;
-    if (
-      minTier !== undefined &&
-      !tiers.some((tier) => meetsTier(tier, minTier))
-    ) {
-      continue;
+    if (minTier !== undefined) {
+      // Superseded models have effective tier F, which meets no input tier.
+      if (supersededByMap.has(entry)) continue;
+      if (!tiers.some((tier) => meetsTier(tier, minTier))) continue;
     }
     present.add(entry.provider);
   }

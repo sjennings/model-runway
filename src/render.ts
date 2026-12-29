@@ -654,6 +654,9 @@ function capabilityModelRow(
     label: model.label,
     ...(withCapability ? { capability: model.capability } : {}),
     tier: formatTier(model.tier, model.provisional),
+    ...(model.supersededBy !== undefined
+      ? { supersededBy: model.supersededBy }
+      : {}),
     score: model.score ?? model.overallScore ?? UNKNOWN,
     ...(hasPrice
       ? {

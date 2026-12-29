@@ -31,6 +31,7 @@ import {
 } from "./effort.js";
 import { CliError } from "./errors.js";
 import { isEffortSupported } from "./overlays.js";
+import { computeSupersededBy } from "./supersession.js";
 import {
   getActiveProviderManifests,
   type ProviderManifest,
@@ -133,6 +134,7 @@ export function selectModel(
       manifests,
       options.capabilitiesConfig,
     );
+  const supersededByMap = computeSupersededBy(resolvedModels);
 
   if (
     options.minRunwaySeconds !== undefined &&
@@ -280,6 +282,7 @@ export function selectModel(
           selection.costBands,
           undefined,
           launchId,
+          supersededByMap.get(entry),
         );
         if (publishedEffort !== undefined) candidate.effort = publishedEffort;
         return candidate;
@@ -302,6 +305,8 @@ export function selectModel(
             rating,
             ...(taskCost !== undefined ? { averageTaskCost: taskCost } : {}),
           },
+          undefined,
+          supersededByMap.get(entry),
         );
       };
 
@@ -541,12 +546,16 @@ export function selectModel(
         if (measured) tiers.push(measured.tier);
       }
       if (tiers.length === 0) continue;
-      if (tiers.some((tier) => meetsTier(tier, options.minTier))) continue;
-      excluded.push({
-        provider: entry.provider,
-        id: entry.id,
-        cause: "below_tier",
-      });
+      if (
+        supersededByMap.has(entry) ||
+        !tiers.some((tier) => meetsTier(tier, options.minTier))
+      ) {
+        excluded.push({
+          provider: entry.provider,
+          id: entry.id,
+          cause: "below_tier",
+        });
+      }
     }
   }
   if (survivors.length === 0) {

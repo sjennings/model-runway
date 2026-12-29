@@ -20,6 +20,7 @@ import {
   isEffortSupported,
   type MergedOverlayEntry,
 } from "./overlays.js";
+import { computeSupersededBy } from "./supersession.js";
 import {
   compareModelIdentity,
   compareModelsByRunway,
@@ -42,6 +43,7 @@ import {
   type CapabilityRating,
   type CapabilitySortKey,
   type CapabilityTier,
+  type EffectiveCapabilityTier,
   type EffectiveAvailability,
   type OverlaySourceSummary,
   type ProviderQuota,
@@ -312,6 +314,7 @@ function measuredEffortMeasurements(
   capability: string,
   supportedEfforts: readonly Effort[] | undefined,
   minTier: CapabilityTier | undefined,
+  superseded = false,
 ): CapabilityMeasurement[] {
   const effortRatings = model.effortRatings;
   if (!effortRatings) return [];
@@ -326,7 +329,12 @@ function measuredEffortMeasurements(
   const result: CapabilityMeasurement[] = [];
   for (const effort of efforts) {
     const rating = effortRatings[effort]![capability]!;
-    if (minTier !== undefined && !meetsTier(rating.tier, minTier)) continue;
+    if (
+      minTier !== undefined &&
+      (superseded || !meetsTier(rating.tier, minTier))
+    ) {
+      continue;
+    }
     const taskCost = model.effortAxisTaskCosts?.[effort]?.[capability];
     result.push({
       effort,
@@ -373,6 +381,7 @@ export function createCapabilityModelsResponse(
       manifests,
       options.capabilitiesConfig,
     );
+  const supersededByMap = computeSupersededBy(resolvedModels);
 
   const expanded = quota.providers.some((provider) => provider.accountKey);
   const providers = expanded
@@ -393,11 +402,13 @@ export function createCapabilityModelsResponse(
             baseId: string;
             row: CapabilityModelRecord;
           }> = [];
+          const supersededBy = supersededByMap.get(entry);
           const rating = entry.model.ratings[capability];
           if (
             rating &&
             (options.minTier === undefined ||
-              meetsTier(rating.tier, options.minTier))
+              (supersededBy === undefined &&
+                meetsTier(rating.tier, options.minTier)))
           ) {
             rows.push({
               baseId: entry.id,
@@ -407,6 +418,9 @@ export function createCapabilityModelsResponse(
                 capability,
                 bands,
                 selection.costBands,
+                undefined,
+                undefined,
+                supersededBy,
               ),
             });
           }
@@ -420,6 +434,7 @@ export function createCapabilityModelsResponse(
             capability,
             supportedEfforts,
             options.minTier,
+            supersededBy !== undefined,
           );
           for (const measurement of measured) {
             rows.push({
@@ -431,6 +446,8 @@ export function createCapabilityModelsResponse(
                 bands,
                 selection.costBands,
                 measurement,
+                undefined,
+                supersededBy,
               ),
             });
           }
@@ -439,6 +456,8 @@ export function createCapabilityModelsResponse(
     )
     .sort(
       (left, right) =>
+        Number(left.row.supersededBy !== undefined) -
+          Number(right.row.supersededBy !== undefined) ||
         left.row.provider.localeCompare(right.row.provider) ||
         (left.row.accountKey ?? "").localeCompare(right.row.accountKey ?? "") ||
         left.baseId.localeCompare(right.baseId) ||
@@ -502,6 +521,7 @@ export function buildCapabilityModelRecord(
   costBands: CostBands = DEFAULT_COST_BANDS,
   measurement?: CapabilityMeasurement,
   launchId?: string,
+  supersededBy?: string,
 ): CapabilityModelRecord {
   const resolvedLaunchId =
     launchId ??
@@ -526,6 +546,8 @@ export function buildCapabilityModelRecord(
   const band: QuotaBand = accountExhausted
     ? "exhausted"
     : classifyQuotaBand(provider.state, effective, bands);
+  const tier: EffectiveCapabilityTier =
+    supersededBy !== undefined ? "F" : rating.tier;
   return {
     provider: entry.provider,
     ...(provider.accountKey ? { accountKey: provider.accountKey } : {}),
@@ -533,13 +555,17 @@ export function buildCapabilityModelRecord(
     slug: entry.slug,
     label: entry.label,
     capability,
-    tier: rating.tier,
+    tier,
     provisional: rating.provisional,
+    ...(supersededBy !== undefined
+      ? { supersededBy, publishedTier: rating.tier }
+      : {}),
     ...(rating.score !== undefined ? { score: rating.score } : {}),
     ...(entry.model.overall !== undefined
       ? {
           overallScore: entry.model.overall.score,
-          overallTier: entry.model.overall.tier,
+          overallTier:
+            supersededBy !== undefined ? "F" : entry.model.overall.tier,
         }
       : {}),
     ...(entry.model.openWeights !== undefined

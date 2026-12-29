@@ -50,14 +50,16 @@ flags:
   --profile-only
   --capability <axis>       Capability axis (e.g. software_eng, architecture, global)
   --tier, --min-tier <S|A|B|C>
-                            Minimum capability tier (S highest .. C lowest)
+                            Minimum capability tier (S highest .. C lowest; input
+                            tiers are S-C only, F is output-only for superseded)
   --capabilities <file|url> Override capabilities.md path or URL
                             (env: MODEL_RUNWAY_CAPABILITIES)
   --overlay <file>          Load an extra overlay file (models, select; repeatable)
   --no-overlays             Load no overlays at all (models, select; cannot combine
                             with --overlay, and gets past an invalid overlay file)
   --sort <tier|score|runway>
-  --allow-downgrade
+  --allow-downgrade         select: allow lower tiers when none meet --tier;
+                            superseded tier F models rank after every S-C model
   --allow-stale
   --min-runway <dur>
   --seed <n>
@@ -98,6 +100,20 @@ overlays and effort comparison (models and select):
   if none has blended price, else none).
   Per-effort launch IDs: set capabilities.modelOverrides[].effortIds in config.json
   (e.g. { "id": "base-id", "effortIds": { "medium": "m-id", "high": "h-id" } }).
+
+superseded model versions (models and select):
+  Among models resolved for one provider, an older version superseded by a newer
+  catalog version of the same lab and family gets output-only tier F (below C) on
+  every axis, for published and overlay-measured ratings. F never meets --tier:
+  strict select excludes it as below_tier (probed and unprobed) and skips probing
+  providers with no other tier-eligible models; --allow-downgrade ranks F after
+  every S-C model. models lists superseded rows last in tier/default order, hides
+  them under --tier C+, and shows F and supersededBy in TOON/JSON. Version is the
+  first number plus optional . or - minor (5.10 > 5.9, 5 = 5.0); family is the
+  rest of the name minus trailing -preview and trailing MMDD release date (MMDD
+  breaks equal-version ties, less than six months ahead wins; 27b sizes stay in
+  family; no version = never superseded). Overlay-only models never supersede.
+  capabilities.md and its cache are not modified; F is invalid as input tier.
 
 import-benchmark (only --format local):
   Input JSON: { "schemaVersion": 1, "axis": "demo_axis", "runId": "run-1",
