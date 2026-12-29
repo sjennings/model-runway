@@ -1,9 +1,13 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseCapabilitiesMarkdown } from "../src/capabilities.js";
+import {
+  parseCapabilitiesMarkdown,
+  resolveProviderCapabilityModels,
+} from "../src/capabilities.js";
 import { DEFAULT_SELECTION_CONFIG } from "../src/config.js";
 import { withQuotaSemantics } from "../src/interpretation.js";
+import { getActiveProviderManifests } from "../src/providers/manifest.js";
 import { selectModel } from "../src/select.js";
 import type {
   CapabilitiesCatalog,
@@ -365,6 +369,583 @@ describe("selectModel 5-stage pipeline with capabilities.md", () => {
     expect(explicit.query.targetEffort).toBe("max");
     // Snaps max -> xhigh
     expect(explicit.selected?.effort).toBe("xhigh");
+  });
+
+  it("compares mixed task and blended costs by blendedPrice so a cheap blended-only model beats a pricier task-cost model", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-cheap` | $1 | eff:high | overall:S(155) | sw:S",
+      "- `openai/gpt-pricey` | $10 | eff:high | overall:S(155) | sw:S",
+    ]);
+    const q = quota(
+      laneWithRemaining("claude", 85),
+      laneWithRemaining("codex", 85),
+    );
+    const result = selectModel(q, catalog, {
+      capability: "software_eng",
+      minTier: "S",
+      seed: 1,
+      capabilitiesConfig: {
+        modelOverrides: [
+          {
+            provider: "codex",
+            slug: "openai/gpt-pricey",
+            averageTaskCost: 0.5,
+          },
+        ],
+      },
+    });
+
+    expect(result.pool.map((model) => model.id)).toEqual(["claude-cheap"]);
+    expect(result.selected?.id).toBe("claude-cheap");
+    expect(result.fallbacks.map((model) => model.id)).toEqual(["gpt-pricey"]);
+  });
+
+  it("uses averageTaskCost for the whole set when every candidate has one, even if blendedPrice disagrees", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-a` | $1 | eff:high | overall:S(155) | sw:S",
+      "- `openai/gpt-b` | $50 | eff:high | overall:S(155) | sw:S",
+    ]);
+    const result = selectModel(
+      quota(laneWithRemaining("claude", 85), laneWithRemaining("codex", 85)),
+      catalog,
+      {
+        capability: "software_eng",
+        minTier: "S",
+        seed: 1,
+        capabilitiesConfig: {
+          modelOverrides: [
+            {
+              provider: "claude",
+              slug: "anthropic/claude-a",
+              averageTaskCost: 5,
+            },
+            { provider: "codex", slug: "openai/gpt-b", averageTaskCost: 1 },
+          ],
+        },
+      },
+    );
+
+    expect(result.pool.map((model) => model.id)).toEqual(["gpt-b"]);
+    expect(result.selected?.id).toBe("gpt-b");
+    expect(result.fallbacks.map((model) => model.id)).toEqual(["claude-a"]);
+  });
+
+  it("orders candidates lacking the chosen measure after those that have it and keeps them as fallbacks", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-a` | $1 | eff:high | overall:S(155) | sw:S",
+      "- `openai/gpt-b` | $10 | eff:high | overall:S(155) | sw:S",
+      "- `zhipuai/glm-c` | - | eff:high | overall:S(155) | sw:S",
+    ]);
+    // Pool chooses blendedPrice ($1 cheapest, $10 outside tolerance); glm-c has
+    // no blendedPrice. Fallback list is {gpt-b ($10), glm-c (no price)}, which
+    // also chooses blendedPrice, so glm-c ranks after gpt-b but stays a fallback.
+    const result = selectModel(
+      quota(
+        laneWithRemaining("claude", 85),
+        laneWithRemaining("codex", 85),
+        laneWithRemaining("zai", 85),
+      ),
+      catalog,
+      {
+        capability: "software_eng",
+        minTier: "S",
+        seed: 1,
+        capabilitiesConfig: {
+          modelOverrides: [
+            {
+              provider: "zai",
+              slug: "zhipuai/glm-c",
+              averageTaskCost: 0.05,
+            },
+          ],
+        },
+      },
+    );
+
+    expect(result.pool.map((model) => model.id)).toEqual(["claude-a"]);
+    expect(result.selected?.id).toBe("claude-a");
+    expect(result.fallbacks.map((model) => model.id)).toEqual([
+      "gpt-b",
+      "glm-c",
+    ]);
+  });
+
+  it("falls back to averageTaskCost when no candidate has blendedPrice, even if only some have task cost", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-a` | - | eff:high | overall:S(155) | sw:S",
+      "- `openai/gpt-b` | - | eff:high | overall:S(155) | sw:S",
+      "- `zhipuai/glm-c` | - | eff:high | overall:S(155) | sw:S",
+    ]);
+    const result = selectModel(
+      quota(
+        laneWithRemaining("claude", 85),
+        laneWithRemaining("codex", 85),
+        laneWithRemaining("zai", 85),
+      ),
+      catalog,
+      {
+        capability: "software_eng",
+        minTier: "S",
+        seed: 1,
+        capabilitiesConfig: {
+          modelOverrides: [
+            {
+              provider: "claude",
+              slug: "anthropic/claude-a",
+              averageTaskCost: 2,
+            },
+            { provider: "codex", slug: "openai/gpt-b", averageTaskCost: 1 },
+          ],
+        },
+      },
+    );
+
+    expect(result.pool.map((model) => model.id)).toEqual(["gpt-b"]);
+    expect(result.selected?.id).toBe("gpt-b");
+    expect(result.fallbacks.map((model) => model.id)).toEqual([
+      "claude-a",
+      "glm-c",
+    ]);
+  });
+
+  it("keeps every candidate in the draw pool when no candidate has any cost measure", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-a` | - | eff:high | overall:S(155) | sw:S",
+      "- `openai/gpt-b` | - | eff:high | overall:S(155) | sw:S",
+      "- `zhipuai/glm-c` | - | eff:high | overall:S(155) | sw:S",
+    ]);
+    const result = selectModel(
+      quota(
+        laneWithRemaining("claude", 85),
+        laneWithRemaining("codex", 85),
+        laneWithRemaining("zai", 85),
+      ),
+      catalog,
+      {
+        capability: "software_eng",
+        minTier: "S",
+        seed: 1,
+      },
+    );
+
+    expect(result.pool.map((model) => model.id)).toEqual([
+      "claude-a",
+      "gpt-b",
+      "glm-c",
+    ]);
+    expect(result.fallbacks).toHaveLength(2);
+    expect(
+      [
+        result.selected!.id,
+        ...result.fallbacks.map((model) => model.id),
+      ].sort(),
+    ).toEqual(["claude-a", "glm-c", "gpt-b"]);
+  });
+
+  it("chooses the cost measure separately for each shared quota scope", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-a` | $1 | eff:high | overall:S(155) | sw:S",
+      "- `anthropic/claude-b` | $50 | eff:high | overall:S(155) | sw:S",
+      "- `openai/gpt-a` | $5 | eff:high | overall:S(155) | sw:S",
+      "- `openai/gpt-b` | $1 | eff:high | overall:S(155) | sw:S",
+    ]);
+    const result = selectModel(
+      quota(laneWithRemaining("claude", 85), laneWithRemaining("codex", 85)),
+      catalog,
+      {
+        capability: "software_eng",
+        minTier: "S",
+        seed: 1,
+        full: true,
+        capabilitiesConfig: {
+          modelOverrides: [
+            {
+              provider: "claude",
+              slug: "anthropic/claude-a",
+              averageTaskCost: 5,
+            },
+            {
+              provider: "claude",
+              slug: "anthropic/claude-b",
+              averageTaskCost: 1,
+            },
+            { provider: "codex", slug: "openai/gpt-a", averageTaskCost: 1 },
+          ],
+        },
+      },
+    );
+
+    // Claude scope has task costs on both models -> claude-b (task $1, blended
+    // $50) represents it. Codex scope mixes task and blended -> gpt-b (blended
+    // $1, no task cost) represents it over gpt-a ($5 blended, task $1).
+    // Winning pool is {claude-b, gpt-b} -> blendedPrice -> gpt-b alone.
+    expect(result.selected?.id).toBe("gpt-b");
+    expect(result.pool.map((model) => model.id)).toEqual(["gpt-b"]);
+    expect(result.fallbacks.map((model) => model.id)).toEqual(["claude-b"]);
+    expect(result.excluded).toEqual([
+      {
+        provider: "claude",
+        id: "claude-a",
+        cause: "shared_scope",
+        reason: "Quota scope represented by claude-b",
+      },
+      {
+        provider: "codex",
+        id: "gpt-a",
+        cause: "shared_scope",
+        reason: "Quota scope represented by gpt-b",
+      },
+    ]);
+  });
+
+  it("chooses the cost measure of a fallback list independently of the draw pool measure", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-a` | $1 | eff:high | overall:S(155) | sw:S",
+      "- `openai/gpt-b` | $50 | eff:high | overall:S(155) | sw:S",
+      "- `zhipuai/glm-c` | - | eff:high | overall:S(155) | sw:S",
+    ]);
+    // Pool chooses blendedPrice ($1 only). The remaining fallback list has
+    // task costs on both models ($0.2 and $0.05), so it orders by task cost
+    // even though glm-c has no blendedPrice.
+    const result = selectModel(
+      quota(
+        laneWithRemaining("claude", 85),
+        laneWithRemaining("codex", 85),
+        laneWithRemaining("zai", 85),
+      ),
+      catalog,
+      {
+        capability: "software_eng",
+        minTier: "S",
+        seed: 1,
+        capabilitiesConfig: {
+          modelOverrides: [
+            {
+              provider: "codex",
+              slug: "openai/gpt-b",
+              averageTaskCost: 0.2,
+            },
+            {
+              provider: "zai",
+              slug: "zhipuai/glm-c",
+              averageTaskCost: 0.05,
+            },
+          ],
+        },
+      },
+    );
+
+    expect(result.pool.map((model) => model.id)).toEqual(["claude-a"]);
+    expect(result.selected?.id).toBe("claude-a");
+    expect(result.fallbacks.map((model) => model.id)).toEqual([
+      "glm-c",
+      "gpt-b",
+    ]);
+  });
+
+  it("uses one cost measure per scope and per fallback list during downgrade", () => {
+    const catalog = miniCatalog([
+      "- `openai/gpt-top` | $4 | eff:high | overall:A(160) | sw:A",
+      "- `anthropic/claude-a` | $5 | eff:high | overall:A(150) | sw:A",
+      "- `anthropic/claude-b` | $2 | eff:high | overall:A(150) | sw:A",
+      "- `google/gemini-a` | $8 | eff:high | overall:A(150) | sw:A",
+      "- `zhipuai/glm-c` | - | eff:high | overall:A(150) | sw:A",
+    ]);
+    const result = selectModel(
+      quota(
+        laneWithRemaining("codex", 85),
+        laneWithRemaining("claude", 85),
+        laneWithRemaining("agy", 85),
+        laneWithRemaining("zai", 85),
+      ),
+      catalog,
+      {
+        capability: "software_eng",
+        minTier: "S",
+        allowDowngrade: true,
+        seed: 1,
+        capabilitiesConfig: {
+          modelOverrides: [
+            {
+              provider: "claude",
+              slug: "anthropic/claude-a",
+              averageTaskCost: 1,
+            },
+            { provider: "zai", slug: "zhipuai/glm-c", averageTaskCost: 0.1 },
+          ],
+        },
+      },
+    );
+
+    expect(result.downgraded).toBe(true);
+    expect(result.selected?.id).toBe("gpt-top");
+    // Claude shared scope under downgrade picks claude-b ($2 blended) over
+    // claude-a ($5 blended, task $1). Downgraded fallbacks then choose
+    // blendedPrice, so priced peers precede glm-c (no blended price, cheap task).
+    expect(result.fallbacks.map((model) => model.id)).toEqual([
+      "claude-b",
+      "gemini-a",
+      "glm-c",
+    ]);
+  });
+
+  it("returns identical results for every input order of a mixed-cost set", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-a` | $1 | eff:high | overall:S(155) | sw:S",
+      "- `anthropic/claude-b` | $6 | eff:high | overall:S(155) | sw:S",
+      "- `openai/gpt-b` | $1.05 | eff:high | overall:S(155) | sw:S",
+      "- `zhipuai/glm-c` | - | eff:high | overall:A(150) | sw:A",
+    ]);
+    const capabilitiesConfig = {
+      modelOverrides: [
+        {
+          provider: "claude" as const,
+          slug: "anthropic/claude-b",
+          averageTaskCost: 0.5,
+        },
+        {
+          provider: "zai" as const,
+          slug: "zhipuai/glm-c",
+          averageTaskCost: 0.1,
+        },
+      ],
+    };
+    const resolvedModels = resolveProviderCapabilityModels(
+      catalog,
+      getActiveProviderManifests(),
+      capabilitiesConfig,
+    );
+    const lanes = [
+      laneWithRemaining("claude", 85),
+      laneWithRemaining("codex", 85),
+      laneWithRemaining("zai", 85),
+    ];
+
+    const permutations = <T>(items: readonly T[]): T[][] => {
+      if (items.length <= 1) return [items.slice()];
+      return items.flatMap((item, index) =>
+        permutations([...items.slice(0, index), ...items.slice(index + 1)]).map(
+          (rest) => [item, ...rest],
+        ),
+      );
+    };
+
+    for (const allowDowngrade of [false, true]) {
+      const baseline = selectModel(quota(...lanes), catalog, {
+        capability: "software_eng",
+        minTier: "S",
+        allowDowngrade,
+        seed: 7,
+        full: true,
+        capabilitiesConfig,
+      });
+      const expected = {
+        selected: baseline.selected?.id,
+        pool: baseline.pool.map((model) => model.id),
+        fallbacks: baseline.fallbacks.map((model) => model.id),
+        excluded: baseline.excluded,
+        reason: baseline.reason,
+        band: baseline.band,
+      };
+
+      for (const permutedModels of permutations(resolvedModels)) {
+        for (const permutedLanes of permutations(lanes)) {
+          const result = selectModel(quota(...permutedLanes), catalog, {
+            capability: "software_eng",
+            minTier: "S",
+            allowDowngrade,
+            seed: 7,
+            full: true,
+            capabilitiesConfig,
+            resolvedModels: permutedModels,
+          });
+          expect({
+            selected: result.selected?.id,
+            pool: result.pool.map((model) => model.id),
+            fallbacks: result.fallbacks.map((model) => model.id),
+            excluded: result.excluded,
+            reason: result.reason,
+            band: result.band,
+          }).toEqual(expected);
+        }
+      }
+    }
+  });
+
+  it("returns identical pool, deduplicated representatives and fallbacks across input orders when scopes mix measures", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-a` | $1 | eff:high | overall:S(155) | sw:S",
+      "- `anthropic/claude-b` | $6 | eff:high | overall:S(155) | sw:S",
+      "- `openai/gpt-b` | $1.10 | eff:high | overall:S(155) | sw:S",
+      "- `zhipuai/glm-c` | - | eff:high | overall:S(155) | sw:S",
+    ]);
+    const capabilitiesConfig = {
+      modelOverrides: [
+        {
+          provider: "claude" as const,
+          slug: "anthropic/claude-b",
+          averageTaskCost: 0.4,
+        },
+        {
+          provider: "zai" as const,
+          slug: "zhipuai/glm-c",
+          averageTaskCost: 0.05,
+        },
+      ],
+    };
+    const resolvedModels = resolveProviderCapabilityModels(
+      catalog,
+      getActiveProviderManifests(),
+      capabilitiesConfig,
+    );
+    const lanes = [
+      laneWithRemaining("claude", 85),
+      laneWithRemaining("codex", 85),
+      laneWithRemaining("zai", 85),
+    ];
+    const permutations = <T>(items: readonly T[]): T[][] => {
+      if (items.length <= 1) return [items.slice()];
+      return items.flatMap((item, index) =>
+        permutations([...items.slice(0, index), ...items.slice(index + 1)]).map(
+          (rest) => [item, ...rest],
+        ),
+      );
+    };
+
+    const first = selectModel(quota(...lanes), catalog, {
+      capability: "software_eng",
+      minTier: "S",
+      seed: 3,
+      full: true,
+      resolvedModels,
+    });
+    const snapshot = (response: ReturnType<typeof selectModel>) => ({
+      selected: response.selected?.id,
+      pool: response.pool.map((model) => model.id),
+      fallbacks: response.fallbacks.map((model) => model.id),
+      excluded: response.excluded,
+    });
+
+    for (const permutedModels of permutations(resolvedModels)) {
+      for (const permutedLanes of permutations(lanes)) {
+        const result = selectModel(quota(...permutedLanes), catalog, {
+          capability: "software_eng",
+          minTier: "S",
+          seed: 3,
+          full: true,
+          resolvedModels: permutedModels,
+        });
+        expect(snapshot(result)).toEqual(snapshot(first));
+      }
+    }
+  });
+
+  it("orders every permutation of a mixed pair consistently in shared-scope dedup and fallbacks", () => {
+    // X and Z have task costs, Y only has a blended price. Choosing task cost
+    // when both sides have one and blended price otherwise would be
+    // non-transitive on {X, Y, Z}: X < Z by task cost, Y < X and Z < Y by
+    // blended price.
+    const catalog = miniCatalog([
+      "- `anthropic/claude-x` | $100 | eff:high | overall:S(155) | sw:S",
+      "- `anthropic/claude-y` | $50 | eff:high | overall:S(155) | sw:S",
+      "- `anthropic/claude-z` | $10 | eff:high | overall:S(155) | sw:S",
+    ]);
+    const capabilitiesConfig = {
+      modelOverrides: [
+        {
+          provider: "claude" as const,
+          slug: "anthropic/claude-x",
+          averageTaskCost: 1,
+        },
+        {
+          provider: "claude" as const,
+          slug: "anthropic/claude-z",
+          averageTaskCost: 2,
+        },
+      ],
+    };
+    const resolvedModels = resolveProviderCapabilityModels(
+      catalog,
+      getActiveProviderManifests(),
+      capabilitiesConfig,
+    );
+    const permutations = <T>(items: readonly T[]): T[][] => {
+      if (items.length <= 1) return [items.slice()];
+      return items.flatMap((item, index) =>
+        permutations([...items.slice(0, index), ...items.slice(index + 1)]).map(
+          (rest) => [item, ...rest],
+        ),
+      );
+    };
+
+    // Shared scope on one claude lane: claude-z (blended $10) wins every order.
+    for (const permutedModels of permutations(resolvedModels)) {
+      const result = selectModel(
+        quota(laneWithRemaining("claude", 85)),
+        catalog,
+        {
+          capability: "software_eng",
+          minTier: "S",
+          seed: 1,
+          full: true,
+          resolvedModels: permutedModels,
+        },
+      );
+      expect(result.selected?.id).toBe("claude-z");
+      expect(result.excluded?.map((entry) => entry.id)).toEqual([
+        "claude-x",
+        "claude-y",
+      ]);
+    }
+
+    // Same three candidates in the fallback list after a $1 draw-pool winner.
+    const fallbackCatalog = miniCatalog([
+      "- `openai/gpt-pool` | $1 | eff:high | overall:S(155) | sw:S",
+      "- `anthropic/claude-x` | $100 | eff:high | overall:S(155) | sw:S",
+      "- `zhipuai/glm-y` | $50 | eff:high | overall:S(155) | sw:S",
+      "- `google/gemini-z` | $10 | eff:high | overall:S(155) | sw:S",
+    ]);
+    const fallbackConfig = {
+      modelOverrides: [
+        {
+          provider: "claude" as const,
+          slug: "anthropic/claude-x",
+          averageTaskCost: 1,
+        },
+        {
+          provider: "google" as const,
+          slug: "google/gemini-z",
+          averageTaskCost: 2,
+        },
+      ],
+    };
+    const fallbackModels = resolveProviderCapabilityModels(
+      fallbackCatalog,
+      getActiveProviderManifests(),
+      fallbackConfig,
+    );
+    const lanes = [
+      laneWithRemaining("codex", 85),
+      laneWithRemaining("claude", 85),
+      laneWithRemaining("zai", 85),
+      laneWithRemaining("agy", 85),
+    ];
+    for (const permutedModels of permutations(fallbackModels)) {
+      for (const permutedLanes of permutations(lanes)) {
+        const result = selectModel(quota(...permutedLanes), fallbackCatalog, {
+          capability: "software_eng",
+          minTier: "S",
+          seed: 1,
+          resolvedModels: permutedModels,
+        });
+        expect(result.pool.map((model) => model.id)).toEqual(["gpt-pool"]);
+        expect(result.fallbacks.map((model) => model.id)).toEqual([
+          "gemini-z",
+          "glm-y",
+          "claude-x",
+        ]);
+      }
+    }
   });
 
   it("reports unprobed providers' sub-tier models as below_tier in excluded", () => {

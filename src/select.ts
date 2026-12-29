@@ -399,16 +399,24 @@ export function selectModel(
 
   const drawPoolSet = new Set(drawPool);
   const remainingPool = drawPool.filter((candidate) => candidate !== selected);
-  const remainingEligible = deduped
-    .filter((candidate) => !drawPoolSet.has(candidate))
-    .sort(compareFallbackOrder);
+  const remainingEligible = deduped.filter(
+    (candidate) => !drawPoolSet.has(candidate),
+  );
+  const remainingCostKey = costKeyFor(remainingEligible);
+  remainingEligible.sort((left, right) =>
+    compareFallbackOrder(remainingCostKey, left, right),
+  );
   const downgradedByScope = dedupeSharedScopes(
     downgradedRest,
     compareDowngradeScopeRepresentative,
   );
-  const downgradedFallbacks = [...downgradedByScope.values()]
-    .filter((candidate) => !primaryByScope.has(sharedScopeKey(candidate)))
-    .sort(compareDowngradeFallbackOrder);
+  const downgradedFallbacks = [...downgradedByScope.values()].filter(
+    (candidate) => !primaryByScope.has(sharedScopeKey(candidate)),
+  );
+  const downgradedCostKey = costKeyFor(downgradedFallbacks);
+  downgradedFallbacks.sort((left, right) =>
+    compareDowngradeFallbackOrder(downgradedCostKey, left, right),
+  );
   const fallbacks = [
     ...remainingPool,
     ...remainingEligible,
@@ -490,17 +498,27 @@ function completionRiskCause(
 function dedupeSharedScopes(
   candidates: readonly CapabilityModelRecord[],
   compare: (
+    key: CostKey | undefined,
     left: CapabilityModelRecord,
     right: CapabilityModelRecord,
   ) => number = compareScopeRepresentative,
 ): Map<string, CapabilityModelRecord> {
-  const bestByScope = new Map<string, CapabilityModelRecord>();
+  const byScope = new Map<string, CapabilityModelRecord[]>();
   for (const candidate of candidates) {
     const scopeKey = sharedScopeKey(candidate);
-    const existing = bestByScope.get(scopeKey);
-    if (!existing || compare(candidate, existing) < 0) {
-      bestByScope.set(scopeKey, candidate);
+    const group = byScope.get(scopeKey);
+    if (group) group.push(candidate);
+    else byScope.set(scopeKey, [candidate]);
+  }
+  const bestByScope = new Map<string, CapabilityModelRecord>();
+  for (const [scopeKey, group] of byScope) {
+    const key = costKeyFor(group);
+    let best = group[0]!;
+    for (let index = 1; index < group.length; index += 1) {
+      const candidate = group[index]!;
+      if (compare(key, candidate, best) < 0) best = candidate;
     }
+    bestByScope.set(scopeKey, best);
   }
   return bestByScope;
 }
@@ -585,10 +603,18 @@ type CostKey = "averageTaskCost" | "blendedPrice";
 function costKeyFor(
   candidates: readonly CapabilityModelRecord[],
 ): CostKey | undefined {
-  if (candidates.some((candidate) => candidate.averageTaskCost !== undefined))
+  if (
+    candidates.length > 0 &&
+    candidates.every((candidate) => candidate.averageTaskCost !== undefined)
+  ) {
     return "averageTaskCost";
-  if (candidates.some((candidate) => candidate.blendedPrice !== undefined))
+  }
+  if (candidates.some((candidate) => candidate.blendedPrice !== undefined)) {
     return "blendedPrice";
+  }
+  if (candidates.some((candidate) => candidate.averageTaskCost !== undefined)) {
+    return "averageTaskCost";
+  }
   return undefined;
 }
 
@@ -643,32 +669,28 @@ function quotaBandRank(band: QuotaBand): number {
 }
 
 function compareCostAsc(
+  key: CostKey | undefined,
   left: CapabilityModelRecord,
   right: CapabilityModelRecord,
 ): number {
-  const leftCost = left.averageTaskCost;
-  const rightCost = right.averageTaskCost;
+  if (key === undefined) return 0;
+  const leftCost = left[key];
+  const rightCost = right[key];
   if (leftCost !== undefined && rightCost !== undefined) {
     return leftCost - rightCost;
   }
   if (leftCost !== undefined) return -1;
   if (rightCost !== undefined) return 1;
-  const leftPrice = left.blendedPrice;
-  const rightPrice = right.blendedPrice;
-  if (leftPrice !== undefined && rightPrice !== undefined) {
-    return leftPrice - rightPrice;
-  }
-  if (leftPrice !== undefined) return -1;
-  if (rightPrice !== undefined) return 1;
   return 0;
 }
 
 function compareScopeRepresentative(
+  key: CostKey | undefined,
   left: CapabilityModelRecord,
   right: CapabilityModelRecord,
 ): number {
   return (
-    compareCostAsc(left, right) ||
+    compareCostAsc(key, left, right) ||
     compareCapabilityDesc(left, right) ||
     compareOrdinal(left.id, right.id)
   );
@@ -676,30 +698,33 @@ function compareScopeRepresentative(
 
 /** Under downgrade, represent each shared scope by its strongest capability first, then lowest cost. */
 function compareDowngradeScopeRepresentative(
+  key: CostKey | undefined,
   left: CapabilityModelRecord,
   right: CapabilityModelRecord,
 ): number {
   return (
     compareCapabilityDesc(left, right) ||
-    compareCostAsc(left, right) ||
+    compareCostAsc(key, left, right) ||
     compareOrdinal(left.id, right.id)
   );
 }
 
 function compareFallbackOrder(
+  key: CostKey | undefined,
   left: CapabilityModelRecord,
   right: CapabilityModelRecord,
 ): number {
   return (
     runwayTierOf(left) - runwayTierOf(right) ||
     quotaBandRank(left.band) - quotaBandRank(right.band) ||
-    compareCostAsc(left, right) ||
+    compareCostAsc(key, left, right) ||
     compareCapabilityDesc(left, right) ||
     compareOrdinalIdentity(left, right)
   );
 }
 
 function compareDowngradeFallbackOrder(
+  key: CostKey | undefined,
   left: CapabilityModelRecord,
   right: CapabilityModelRecord,
 ): number {
@@ -707,7 +732,7 @@ function compareDowngradeFallbackOrder(
     compareCapabilityDesc(left, right) ||
     runwayTierOf(left) - runwayTierOf(right) ||
     quotaBandRank(left.band) - quotaBandRank(right.band) ||
-    compareCostAsc(left, right) ||
+    compareCostAsc(key, left, right) ||
     compareOrdinalIdentity(left, right)
   );
 }
