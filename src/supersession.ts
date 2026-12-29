@@ -6,13 +6,42 @@ export type ModelVersion = {
   minor: number;
 };
 
-/** Family, optional version and optional MMDD release date parsed from a slug. */
+/** Family, optional version and optional release date parsed from a slug. */
 export type ModelFamilyVersion = {
   family: string;
   version?: ModelVersion;
-  /** Valid trailing four-digit MMDD release date (`MMDD`), when present. */
+  /** Valid trailing release date (`MMDD`, `YYYYMMDD` or `YYYY-MM-DD`), when present. */
   releaseDate?: string;
 };
+
+type DateParts = { year?: number; month: number; day: number };
+
+function isValidMonthDay(month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1) return false;
+  return day <= DAYS_IN_MONTH[month - 1]!;
+}
+
+function dayOfYear(parts: { month: number; day: number }): number {
+  return DAYS_BEFORE_MONTH[parts.month - 1]! + parts.day;
+}
+
+function parseDateParts(value: string): DateParts | undefined {
+  const mmdd = /^(\d{2})(\d{2})$/.exec(value);
+  if (mmdd) {
+    const month = Number(mmdd[1]);
+    const day = Number(mmdd[2]);
+    return isValidMonthDay(month, day) ? { month, day } : undefined;
+  }
+  const full = /^(\d{4})-?(\d{2})-?(\d{2})$/.exec(value);
+  if (full) {
+    const year = Number(full[1]);
+    const month = Number(full[2]);
+    const day = Number(full[3]);
+    if (year < 1 || !isValidMonthDay(month, day)) return undefined;
+    return { year, month, day };
+  }
+  return undefined;
+}
 
 const DAYS_BEFORE_MONTH = [
   0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334,
@@ -20,15 +49,6 @@ const DAYS_BEFORE_MONTH = [
 const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 /** Half a 365-day year; strictly smaller forward delta wins on the circle. */
 const HALF_YEAR_DAYS = 182.5;
-
-function mmddDayOfYear(mmdd: string): number | undefined {
-  if (!/^\d{4}$/.test(mmdd)) return undefined;
-  const month = Number(mmdd.slice(0, 2));
-  const day = Number(mmdd.slice(2));
-  if (month < 1 || month > 12) return undefined;
-  if (day < 1 || day > DAYS_IN_MONTH[month - 1]!) return undefined;
-  return DAYS_BEFORE_MONTH[month - 1]! + day;
-}
 
 /** Numeric version comparison (`5.10` > `5.9`, `5` == `5.0`). */
 export function compareModelVersions(
@@ -39,31 +59,41 @@ export function compareModelVersions(
 }
 
 /**
- * Compare two MMDD release dates with no year. Returns positive when `left` is
- * newer than `right` (the one less than six months ahead), negative when older,
- * and `0` when equal or either value is not a valid MMDD date.
+ * Compare two release dates (`MMDD`, `YYYYMMDD` or `YYYY-MM-DD`). Returns
+ * positive when `left` is newer than `right`, negative when older, `0` when
+ * equal or invalid. When both dates carry a year they are compared
+ * chronologically by (year, month, day); otherwise by month and day, treating
+ * the one less than six months ahead as newer.
  */
 export function compareReleaseDates(left: string, right: string): number {
-  const leftDay = mmddDayOfYear(left);
-  const rightDay = mmddDayOfYear(right);
-  if (leftDay === undefined || rightDay === undefined) return 0;
-  const delta = (leftDay - rightDay + 365) % 365;
+  const leftParts = parseDateParts(left);
+  const rightParts = parseDateParts(right);
+  if (leftParts === undefined || rightParts === undefined) return 0;
+  if (leftParts.year !== undefined && rightParts.year !== undefined) {
+    return (
+      leftParts.year - rightParts.year ||
+      leftParts.month - rightParts.month ||
+      leftParts.day - rightParts.day
+    );
+  }
+  const delta = (dayOfYear(leftParts) - dayOfYear(rightParts) + 365) % 365;
   if (delta === 0) return 0;
   return delta < HALF_YEAR_DAYS ? 1 : -1;
 }
 
 /**
  * Derive a model's family and version from its `lab/model` slug (or bare model
- * name). The version is the first number with an optional `.`/`-` minor part;
- * parameter sizes (`27b`, `35b-a3b`) belong to the family, never the version.
- * Trailing `-preview` and a trailing valid MMDD date are excluded from family.
+ * name). The version is the first number with an optional 1–2 digit `.`/`-` minor
+ * part; parameter sizes (`27b`, `35b-a3b`) belong to the family, never the
+ * version. Trailing `-preview` and trailing `MMDD`, `YYYYMMDD` or `YYYY-MM-DD`
+ * release dates are excluded from family.
  */
 export function parseModelFamilyVersion(
   slugOrModel: string,
 ): ModelFamilyVersion {
   const slash = slugOrModel.indexOf("/");
   const name = slash >= 0 ? slugOrModel.slice(slash + 1) : slugOrModel;
-  const pattern = /(\d+)(?:[.-](\d+))?/g;
+  const pattern = /(\d+)(?:[.-](\d{1,2})(?!\d))?/g;
 
   let version: ModelVersion | undefined;
   let spanStart = -1;
@@ -105,14 +135,17 @@ export function parseModelFamilyVersion(
 
   let family = rest;
   let releaseDate: string | undefined;
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < 4; pass++) {
     const previewMatch = /-preview$/i.exec(family);
     if (previewMatch) {
       family = family.slice(0, previewMatch.index);
       continue;
     }
-    const dateMatch = /-(\d{4})$/.exec(family);
-    if (dateMatch && mmddDayOfYear(dateMatch[1]!) !== undefined) {
+    const dateMatch =
+      /-(\d{4}-\d{2}-\d{2})$/.exec(family) ??
+      /-(\d{8})$/.exec(family) ??
+      /-(\d{4})$/.exec(family);
+    if (dateMatch && parseDateParts(dateMatch[1]!) !== undefined) {
       releaseDate ??= dateMatch[1];
       family = family.slice(0, dateMatch.index);
       continue;

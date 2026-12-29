@@ -100,7 +100,12 @@ function manifest(
   };
 }
 
-function lane(provider: ProviderId, rem = 85): ProviderQuota {
+function lane(
+  provider: ProviderId,
+  rem = 85,
+  opts: { stale?: boolean } = {},
+): ProviderQuota {
+  const stale = opts.stale ?? false;
   return withQuotaSemantics(
     {
       provider,
@@ -116,7 +121,7 @@ function lane(provider: ProviderId, rem = 85): ProviderQuota {
           resetsAt: "2026-12-10T17:00:00.000Z",
         },
       ],
-      state: { status: "fresh", stale: false },
+      state: { status: stale ? "stale" : "fresh", stale },
     },
     GENERATED_AT,
   );
@@ -225,6 +230,41 @@ describe("parseModelFamilyVersion", () => {
       family: "deepseek-v-flash-9999",
       version: { major: 4, minor: 1 },
     },
+    {
+      name: "deepseek-v4-0324",
+      family: "deepseek-v",
+      version: { major: 4, minor: 0 },
+      releaseDate: "0324",
+    },
+    {
+      name: "deepseek/deepseek-v4-0324",
+      family: "deepseek-v",
+      version: { major: 4, minor: 0 },
+      releaseDate: "0324",
+    },
+    {
+      name: "claude-opus-4-20250514",
+      family: "claude-opus",
+      version: { major: 4, minor: 0 },
+      releaseDate: "20250514",
+    },
+    {
+      name: "claude-haiku-4-5-20251001",
+      family: "claude-haiku",
+      version: { major: 4, minor: 5 },
+      releaseDate: "20251001",
+    },
+    {
+      name: "gpt-6-2026-01-15",
+      family: "gpt",
+      version: { major: 6, minor: 0 },
+      releaseDate: "2026-01-15",
+    },
+    {
+      name: "local/qwen3.8-27b",
+      family: "qwen-27b",
+      version: { major: 3, minor: 8 },
+    },
   ];
 
   for (const row of cases) {
@@ -275,6 +315,72 @@ describe("computeSupersededBy", () => {
     const map = computeSupersededBy([b, a]);
     expect(map.get(a)).toBe("lab/m-5.10");
     expect(map.has(b)).toBe(false);
+  });
+
+  it("compares full dates by year (and month/day within a year), and mixed dates by month/day", () => {
+    expect(compareReleaseDates("20251001", "20250101")).toBeGreaterThan(0);
+    expect(compareReleaseDates("2024-12-31", "20250514")).toBeLessThan(0);
+    expect(compareReleaseDates("2026-01-15", "2026-01-14")).toBeGreaterThan(0);
+    expect(compareReleaseDates("2025-01-15", "2025-12-14")).toBeLessThan(0);
+    // One yearless date -> existing month-and-day circular rule.
+    expect(compareReleaseDates("0115", "2025-12-14")).toBeGreaterThan(0);
+    expect(compareReleaseDates("2025-12-14", "0115")).toBeLessThan(0);
+  });
+
+  it("does not confuse dates with minors or families, and breaks equal-version date ties", () => {
+    const catalog = miniCatalog([
+      "- `anthropic/claude-opus-4` | $4 | overall:A(140) | sw:A",
+      "- `anthropic/claude-opus-4-6` | $4 | overall:A(145) | sw:A",
+      "- `anthropic/claude-opus-4-20250514` | $4 | overall:A(150) | sw:A",
+      "- `anthropic/claude-haiku-4-5` | $2 | overall:A(140) | sw:A",
+      "- `anthropic/claude-haiku-4-5-20251001` | $2 | overall:A(141) | sw:A",
+      "- `anthropic/claude-haiku-4-5-20250101` | $2 | overall:A(142) | sw:A",
+      "- `anthropic/claude-haiku-5-5` | $2 | overall:S(155) | sw:S",
+    ]);
+    const resolved = resolveProviderCapabilityModels(catalog, [
+      manifest("claude", { labs: ["anthropic"] }),
+    ]);
+    const bySlug = (slug: string) => resolved.find((r) => r.slug === slug)!;
+    const map = computeSupersededBy(resolved);
+
+    // opus-4-20250514 is version 4, not 4.20250514 -> never supersedes opus-4-6.
+    expect(map.get(bySlug("anthropic/claude-opus-4-6"))).toBeUndefined();
+    expect(map.get(bySlug("anthropic/claude-opus-4"))).toBe(
+      "anthropic/claude-opus-4-6",
+    );
+
+    // haiku-4-5-20251001 is family claude-haiku version 4.5 -> superseded by 5.5.
+    expect(map.get(bySlug("anthropic/claude-haiku-4-5-20251001"))).toBe(
+      "anthropic/claude-haiku-5-5",
+    );
+    expect(map.get(bySlug("anthropic/claude-haiku-4-5"))).toBe(
+      "anthropic/claude-haiku-5-5",
+    );
+
+    // Equal versions, both dated: full date picks 20251001 over 20250101.
+    // (haiku-5-5 also supersedes both, so isolate 4.5 family entries on codex.)
+    const only45 = resolveProviderCapabilityModels(catalog, [
+      manifest("codex", {
+        slugs: [
+          "anthropic/claude-haiku-4-5-20251001",
+          "anthropic/claude-haiku-4-5-20250101",
+        ],
+      }),
+    ]);
+    const map45 = computeSupersededBy(only45);
+    expect(map45.get(only45[1]!)).toBe("anthropic/claude-haiku-4-5-20251001");
+    expect(map45.get(only45[0]!)).toBeUndefined();
+
+    // Equal version where only one has a date: neither supersedes the other.
+    const mixedDate = resolveProviderCapabilityModels(catalog, [
+      manifest("codex", {
+        slugs: [
+          "anthropic/claude-haiku-4-5",
+          "anthropic/claude-haiku-4-5-20251001",
+        ],
+      }),
+    ]);
+    expect(computeSupersededBy(mixedDate).size).toBe(0);
   });
 
   it("breaks equal-version ties by trailing MMDD release date, including year wrap", () => {
@@ -474,6 +580,53 @@ describe("selectModel with superseded models", () => {
     expect(down.excluded).toEqual([
       expect.objectContaining({ id: "solar-3", cause: "shared_scope" }),
     ]);
+  });
+
+  it("with --allow-downgrade --allow-stale, picks a stale S-C model before a fresh F model", () => {
+    const catalog = miniCatalog([
+      "- `lab/fresh-4` | $1 | overall:S(170) | sw:S",
+      "- `lab/fresh-5` | $9 | overall:A(150) | arch:A",
+      "- `lab/stale-1` | $5 | overall:B(130) | sw:B",
+    ]);
+    const manifests = [
+      manifest("claude", { slugs: ["lab/fresh-4", "lab/fresh-5"] }),
+      manifest("zai", { slugs: ["lab/stale-1"] }),
+    ];
+    const resolved = resolveProviderCapabilityModels(catalog, manifests);
+    const lanes = quota(lane("claude", 85), lane("zai", 85, { stale: true }));
+
+    const response = selectModel(lanes, catalog, {
+      capability: "software_eng",
+      minTier: "S",
+      allowDowngrade: true,
+      allowStale: true,
+      full: true,
+      seed: 1,
+      manifests,
+      resolvedModels: resolved,
+    });
+    expect(response.selected).toMatchObject({
+      slug: "lab/stale-1",
+      tier: "B",
+    });
+    expect(response.downgraded).toBe(true);
+    expect(
+      response.fallbacks.every((model) => model.tier !== "F") ||
+        response.fallbacks.findIndex((m) => m.tier === "F") ===
+          response.fallbacks.length - 1,
+    ).toBe(true);
+
+    // Without --allow-stale the stale lane is gated out, so fresh F can be picked.
+    const noStale = selectModel(lanes, catalog, {
+      capability: "software_eng",
+      minTier: "S",
+      allowDowngrade: true,
+      full: true,
+      seed: 1,
+      manifests,
+      resolvedModels: resolved,
+    });
+    expect(noStale.selected?.tier).toBe("F");
   });
 
   it("reports superseded models on unprobed lanes as below_tier (and non-superseded unprobed ones accurately)", () => {

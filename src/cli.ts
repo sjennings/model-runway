@@ -59,7 +59,7 @@ flags:
                             with --overlay, and gets past an invalid overlay file)
   --sort <tier|score|runway>
   --allow-downgrade         select: allow lower tiers when none meet --tier;
-                            superseded tier F models rank after every S-C model
+                            tier F ranks after every S-C model (stale or fresh)
   --allow-stale
   --min-runway <dur>
   --seed <n>
@@ -107,12 +107,14 @@ superseded model versions (models and select):
   every axis, for published and overlay-measured ratings. F never meets --tier:
   strict select excludes it as below_tier (probed and unprobed) and skips probing
   providers with no other tier-eligible models; --allow-downgrade ranks F after
-  every S-C model. models lists superseded rows last in tier/default order, hides
-  them under --tier C+, and shows F and supersededBy in TOON/JSON. Version is the
-  first number plus optional . or - minor (5.10 > 5.9, 5 = 5.0); family is the
-  rest of the name minus trailing -preview and trailing MMDD release date (MMDD
-  breaks equal-version ties, less than six months ahead wins; 27b sizes stay in
-  family; no version = never superseded). Overlay-only models never supersede.
+  every S-C model (stale or fresh). models lists superseded rows last in
+  tier/default order, hides them under --tier C+, and shows F and supersededBy in
+  TOON/JSON. Version is the first number plus optional 1-2 digit . or - minor
+  (5.10 > 5.9, 5 = 5.0); family is the rest minus trailing -preview and trailing
+  MMDD, YYYYMMDD or YYYY-MM-DD release date (equal versions: both full dates by
+  year/date, otherwise month/day <6 months ahead wins; only one dated = tie not
+  broken; 27b sizes stay in family; no version = never superseded).
+  Overlay-only models never supersede.
   capabilities.md and its cache are not modified; F is invalid as input tier.
 
 import-benchmark (only --format local):

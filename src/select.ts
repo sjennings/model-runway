@@ -478,13 +478,16 @@ export function selectModel(
   if (primarySurvivors.length > 0) {
     survivors = primarySurvivors;
   } else if (allowDowngrade && stage2Survivors.length > 0) {
-    // Stale lanes rank below fresh ones: draw the downgraded pick from the
-    // highest tier (and highest score within that tier) among fresh survivors,
-    // using stale survivors only when no fresh one exists.
-    const fresh = stage2Survivors.filter(
-      (candidate) => !isStaleLane(candidate.state),
+    // Superseded F models come after every S-C model, stale or fresh: choose
+    // among S-C survivors first (falling back to F only when no S-C model
+    // exists), then keep the existing fresh-before-stale preference within
+    // that pool for highest tier and highest score.
+    const current = stage2Survivors.filter(
+      (candidate) => candidate.tier !== "F",
     );
-    const pickFrom = fresh.length > 0 ? fresh : stage2Survivors;
+    const tierPool = current.length > 0 ? current : stage2Survivors;
+    const fresh = tierPool.filter((candidate) => !isStaleLane(candidate.state));
+    const pickFrom = fresh.length > 0 ? fresh : tierPool;
     const maxTier = Math.max(
       ...pickFrom.map((candidate) => tierRank(candidate.tier)),
     );
