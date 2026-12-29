@@ -4,3 +4,11 @@ node_modules/
 *.log
 coverage/
 .tmp-cache/
+
+# BMad (installed locally with npx bmad-method)
+.agents/skills/bmad*
+.agents/skills/bmod*
+.claude/skills/bmad*
+.claude/skills/bmod*
+_bmad/
+skills-lock.json
