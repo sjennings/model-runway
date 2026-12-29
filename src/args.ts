@@ -60,6 +60,10 @@ export type QuotaFlags = {
   maxAgeSeconds?: number;
   /** `--tui` palette selection; unset defers to `MODEL_RUNWAY_THEME`, then `dark`. */
   theme?: TuiThemeSetting;
+  /** Additional overlay files from `--overlay` (models and select only). */
+  overlays?: string[];
+  /** True when `--no-overlays` is set (models and select only). */
+  noOverlays?: boolean;
 };
 
 /** Refresh bounds: fast enough to feel live, slow enough to stay polite. */
@@ -128,6 +132,13 @@ export function parseFlags(args: string[]): QuotaFlags {
   ) {
     throw new CliError(
       "--capability, --tier/--min-tier, and --capabilities are only supported by the models and select commands",
+      "VALIDATION_ERROR",
+      ["Run `model-runway models --help` or `model-runway select --help`"],
+    );
+  }
+  if (flags.overlays !== undefined || flags.noOverlays === true) {
+    throw new CliError(
+      "--overlay and --no-overlays are only supported by the models and select commands",
       "VALIDATION_ERROR",
       ["Run `model-runway models --help` or `model-runway select --help`"],
     );
@@ -598,6 +609,8 @@ function parseCommonFlags(
   let allowStale = false;
   let minRunwaySeconds: number | undefined;
   let seed: number | undefined;
+  let overlays: string[] | undefined;
+  let noOverlays = false;
 
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
@@ -732,6 +745,25 @@ function parseCommonFlags(
       minRunwaySeconds = parseMinRunwayValue(arg.slice("--min-runway=".length));
       continue;
     }
+    if (arg === "--overlay") {
+      const value = parseTextValue(args[index + 1], true, OVERLAY_VALUE);
+      overlays = [...(overlays ?? []), value];
+      index++;
+      continue;
+    }
+    if (arg.startsWith("--overlay=")) {
+      const value = parseTextValue(
+        arg.slice("--overlay=".length),
+        false,
+        OVERLAY_VALUE,
+      );
+      overlays = [...(overlays ?? []), value];
+      continue;
+    }
+    if (arg === "--no-overlays") {
+      noOverlays = true;
+      continue;
+    }
     if (arg === "--seed") {
       seed = parseSeedValue(args[index + 1]);
       index++;
@@ -796,6 +828,16 @@ function parseCommonFlags(
     );
   }
 
+  if (noOverlays && overlays !== undefined && overlays.length > 0) {
+    throw new CliError(
+      "--no-overlays cannot be combined with --overlay",
+      "VALIDATION_ERROR",
+      [
+        "Pass --no-overlays to load no overlays, or --overlay <file> to load specific overlays",
+      ],
+    );
+  }
+
   const { providers, namedProviders } = parseProviderScope(
     providerValues,
     defaultProviders,
@@ -821,6 +863,8 @@ function parseCommonFlags(
     ...(capability !== undefined ? { capability } : {}),
     ...(minTier !== undefined ? { minTier } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
+    ...(overlays !== undefined ? { overlays } : {}),
+    ...(noOverlays ? { noOverlays: true } : {}),
     allowDowngrade,
     allowStale,
     ...(minRunwaySeconds !== undefined ? { minRunwaySeconds } : {}),
@@ -939,6 +983,11 @@ function parseSortValue(value: string | undefined): CapabilitySortKey {
 const CAPABILITY_VALUE = {
   message: "--capability requires a capability axis name",
   hint: "Pass --capability=<axis> (e.g. software_eng, architecture, terminal_ops, global)",
+} as const;
+
+const OVERLAY_VALUE = {
+  message: "--overlay requires a path to an overlay JSON file",
+  hint: "Pass --overlay=<file> if the path begins with --",
 } as const;
 
 const CAPABILITIES_VALUE = {

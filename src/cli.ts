@@ -228,6 +228,7 @@ const VALUE_TAKING_FLAGS = new Set([
   "--tier",
   "--min-tier",
   "--capabilities",
+  "--overlay",
   "--min-runway",
   "--seed",
   "--effort",

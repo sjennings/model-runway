@@ -32,8 +32,28 @@ export {
   type UserCapabilitiesConfig,
 } from "./config.js";
 export {
+  OVERLAYS_DIR_ENV,
+  OVERLAYS_ENV,
+  findUnmatchedOverlayEntries,
+  isEffortSupported,
+  loadOverlays,
+  mergeOverlaysIntoCatalog,
+  resolveOverlayCapabilityAxis,
+  resolveOverlayDir,
+  validateOverlay,
+  type BenchmarkOverlay,
+  type LoadOverlaysOptions,
+  type LoadedOverlayFile,
+  type LoadedOverlays,
+  type MergedOverlayEntry,
+  type OverlayAxisMetadata,
+  type OverlayEntry,
+  type OverlayRating,
+} from "./overlays.js";
+export {
   accountScope,
   buildCapabilityModelRecord,
+  type CapabilityMeasurement,
   capabilitiesSummary,
   classifyQuotaBand,
   compareCapabilityDesc,

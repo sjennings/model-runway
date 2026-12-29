@@ -850,9 +850,17 @@ export function availableCapabilityAxes(
   catalog: CapabilitiesCatalog,
 ): string[] {
   const axes = new Set<string>();
+  for (const axis of Object.keys(catalog.axes)) {
+    axes.add(axis);
+  }
   for (const model of catalog.models) {
     for (const axis of Object.keys(model.ratings)) {
       axes.add(axis);
+    }
+    for (const byAxis of Object.values(model.effortRatings ?? {})) {
+      for (const axis of Object.keys(byAxis ?? {})) {
+        axes.add(axis);
+      }
     }
   }
   return [...axes].sort((left, right) => {
@@ -875,9 +883,20 @@ export function capabilityProvidersFor(
   const axis = normalizeCapabilityAxis(capability);
   const present = new Set<ProviderId>();
   for (const entry of resolvedModels) {
-    const rating = entry.model.ratings[axis];
-    if (!rating) continue;
-    if (minTier !== undefined && !meetsTier(rating.tier, minTier)) continue;
+    const tiers: CapabilityTier[] = [];
+    const published = entry.model.ratings[axis];
+    if (published) tiers.push(published.tier);
+    for (const byAxis of Object.values(entry.model.effortRatings ?? {})) {
+      const measured = byAxis?.[axis];
+      if (measured) tiers.push(measured.tier);
+    }
+    if (tiers.length === 0) continue;
+    if (
+      minTier !== undefined &&
+      !tiers.some((tier) => meetsTier(tier, minTier))
+    ) {
+      continue;
+    }
     present.add(entry.provider);
   }
   const ordered = manifests

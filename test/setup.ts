@@ -63,6 +63,13 @@ delete process.env.MODEL_RUNWAY_MAX_AGE;
 delete process.env.MODEL_RUNWAY_SNAPSHOT;
 // Capabilities tests supply their own source path or env var.
 delete process.env.MODEL_RUNWAY_CAPABILITIES;
+// Overlays must never come from the developer's real overlay directory or
+// environment list. Tests that exercise overlays point this at a sandbox.
+process.env.MODEL_RUNWAY_OVERLAYS_DIR = join(
+  tmpdir(),
+  `model-runway-test-overlays-${process.pid}-${randomUUID()}`,
+);
+delete process.env.MODEL_RUNWAY_OVERLAYS;
 // Provider manifest tests supply their own custom directory.
 delete process.env.MODEL_RUNWAY_PROVIDERS_DIR;
 delete process.env.MODEL_RUNWAY_OPENCODE_GO_PI_AUTH;

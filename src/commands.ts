@@ -15,7 +15,6 @@ import {
   availableCapabilityAxes,
   capabilityProvidersFor,
   loadCapabilities,
-  normalizeCapabilityAxis,
   resolveProviderCapabilityModels,
   type ResolvedCapabilityModel,
 } from "./capabilities.js";
@@ -24,6 +23,12 @@ import {
   createCapabilityModelsResponse,
 } from "./capability-models.js";
 import { loadModelRunwayConfig, type ModelRunwayConfig } from "./config.js";
+import {
+  loadOverlays,
+  mergeOverlaysIntoCatalog,
+  resolveOverlayCapabilityAxis,
+  type LoadedOverlays,
+} from "./overlays.js";
 import {
   fetchLockPathFor,
   isSnapshotFile,
@@ -361,6 +366,7 @@ async function loadQuota(
 async function loadCapabilityContext(
   capabilitiesFlag: string | undefined,
   rawCapability: string,
+  overlayFlags?: { overlays?: string[]; noOverlays?: boolean },
 ): Promise<{
   config: ModelRunwayConfig;
   catalog: CapabilitiesCatalog;
@@ -368,9 +374,10 @@ async function loadCapabilityContext(
   resolvedModels: ResolvedCapabilityModel[];
   capability: string;
   allCapabilityProviders: ProviderId[];
+  loadedOverlays: LoadedOverlays;
 }> {
   const config = loadModelRunwayConfig();
-  const catalog = await loadCapabilities({
+  const baseCatalog = await loadCapabilities({
     ...(capabilitiesFlag !== undefined ? { source: capabilitiesFlag } : {}),
     ...(config.capabilities.source !== undefined
       ? { configSource: config.capabilities.source }
@@ -379,7 +386,22 @@ async function loadCapabilityContext(
       ? { ttlSeconds: config.capabilities.ttlSeconds }
       : {}),
   });
-  const capability = normalizeCapabilityAxis(rawCapability);
+  const loadedOverlays = loadOverlays({
+    ...(config.capabilities.overlays !== undefined
+      ? { configOverlays: config.capabilities.overlays }
+      : {}),
+    ...(overlayFlags?.overlays !== undefined
+      ? { overlayFiles: overlayFlags.overlays }
+      : {}),
+    ...(overlayFlags?.noOverlays !== undefined
+      ? { noOverlays: overlayFlags.noOverlays }
+      : {}),
+  });
+  const catalog = mergeOverlaysIntoCatalog(baseCatalog, loadedOverlays);
+  const capability = resolveOverlayCapabilityAxis(
+    rawCapability,
+    loadedOverlays.shortCodes,
+  );
   const manifests = getActiveProviderManifests();
   const resolvedModels = resolveProviderCapabilityModels(
     catalog,
@@ -393,6 +415,9 @@ async function loadCapabilityContext(
   );
   if (allCapabilityProviders.length === 0) {
     const available = availableCapabilityAxes(catalog);
+    for (const code of Object.keys(loadedOverlays.shortCodes).sort()) {
+      if (!available.includes(code)) available.push(code);
+    }
     const uncalibrated =
       catalog.uncalibratedAxes?.includes(capability) ?? false;
     const hints: string[] = [];
@@ -421,6 +446,7 @@ async function loadCapabilityContext(
     resolvedModels,
     capability,
     allCapabilityProviders,
+    loadedOverlays,
   };
 }
 
@@ -473,9 +499,11 @@ export async function modelsCommand(
     resolvedModels,
     capability,
     allCapabilityProviders,
+    loadedOverlays,
   } = await loadCapabilityContext(
     flags.capabilities,
     flags.capability ?? "global",
+    flags,
   );
 
   let targetProviders: ProviderId[];
@@ -505,6 +533,8 @@ export async function modelsCommand(
     manifests,
     capabilitiesConfig: config.capabilities,
     resolvedModels,
+    overlays: loadedOverlays.summaries,
+    overlayEntries: loadedOverlays.entries,
   });
 
   if (quota.providers.every(isFailed)) process.exitCode = 1;
@@ -526,7 +556,8 @@ export async function selectCommand(
     resolvedModels,
     capability,
     allCapabilityProviders,
-  } = await loadCapabilityContext(flags.capabilities, flags.capability);
+    loadedOverlays,
+  } = await loadCapabilityContext(flags.capabilities, flags.capability, flags);
 
   const eligibleProviders = flags.allowDowngrade
     ? allCapabilityProviders
@@ -615,6 +646,7 @@ export async function selectCommand(
       manifests,
       capabilitiesConfig: config.capabilities,
       resolvedModels,
+      overlays: loadedOverlays.summaries,
       // The requested scope, so models on providers that were never probed
       // (none clears `minTier`) still report `below_tier`.
       unprobedScope: requestedScope,

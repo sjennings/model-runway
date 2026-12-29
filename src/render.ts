@@ -653,7 +653,7 @@ function capabilityModelRow(
     label: model.label,
     ...(withCapability ? { capability: model.capability } : {}),
     tier: formatTier(model.tier, model.provisional),
-    score: model.score ?? model.overallScore,
+    score: model.score ?? model.overallScore ?? UNKNOWN,
     ...(hasPrice
       ? {
           price:
@@ -727,9 +727,13 @@ export function renderCapabilityModelsToon(
   const hasPrice = response.models.some(
     (model) => model.blendedPrice !== undefined,
   );
-  const models = response.models.map((model) =>
-    capabilityModelRow(model, hasCost, hasPrice, true),
+  const hasMeasuredEffort = response.models.some(
+    (model) => model.effort !== undefined,
   );
+  const models = response.models.map((model) => ({
+    ...capabilityModelRow(model, hasCost, hasPrice, true),
+    ...(hasMeasuredEffort ? { effort: model.effort ?? UNKNOWN } : {}),
+  }));
   const blocks = [
     encode({
       bin: collapseHome(binPath),
@@ -745,8 +749,22 @@ export function renderCapabilityModelsToon(
     encode({ models }),
   ];
   if (response.sort) blocks.push(encode({ sort: response.sort }));
+  if (response.overlays?.length) {
+    blocks.push(encode({ overlays: response.overlays }));
+  }
   if (response.unmatchedWindowIds?.length) {
     blocks.push(encode({ unmatchedWindowIds: response.unmatchedWindowIds }));
+  }
+  if (response.unmatchedOverlays?.length) {
+    blocks.push(
+      encode({
+        unmatchedOverlays: response.unmatchedOverlays.map((entry) => ({
+          slug: entry.slug,
+          effort: entry.effort,
+          ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
+        })),
+      }),
+    );
   }
   if (full) {
     const evidence = capabilityEvidenceRows(
@@ -822,6 +840,9 @@ export function renderSelectToon(
     encode({ pool: response.pool.map(selectRow) }),
     encode({ fallbacks: response.fallbacks.map(selectRow) }),
   ];
+  if (response.overlays?.length) {
+    blocks.push(encode({ overlays: response.overlays }));
+  }
   if (response.reservation) {
     const reservation = response.reservation;
     blocks.push(

@@ -78,6 +78,8 @@ export type UserCapabilitiesConfig = {
   providers?: Record<string, ProviderCapabilitiesManifest>;
   /** Fine-grained per-(provider, slug) overrides. */
   modelOverrides?: CapabilityModelOverride[];
+  /** Overlay JSON files loaded after the overlay directory (`capabilities.overlays`). */
+  overlays?: string[];
 };
 
 export type ModelRunwayConfig = {
@@ -420,6 +422,13 @@ function validateCapabilitiesConfig(
         `capabilities.modelOverrides[${index}]`,
         sourcePath,
       ),
+    );
+  }
+  if (raw.overlays !== undefined) {
+    result.overlays = validateStringArray(
+      raw.overlays,
+      "capabilities.overlays",
+      sourcePath,
     );
   }
   return result;

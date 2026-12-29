@@ -38,6 +38,7 @@ import {
   type CapabilityModelRecord,
   type CapabilityTier,
   type EffectiveAvailability,
+  type OverlaySourceSummary,
   type ProviderId,
   type QuotaBand,
   type QuotaResponse,
@@ -101,6 +102,8 @@ export type SelectModelOptions = {
    * excluded as `not_listed` with that reason. Omit to skip the check.
    */
   orcaUnlisted?: ReadonlyMap<string, string>;
+  /** Loaded overlay sources to report in the response (metadata only until per-effort selection). */
+  overlays?: readonly OverlaySourceSummary[];
 };
 
 /**
@@ -291,12 +294,10 @@ export function selectModel(
     const topTier = pickFrom.filter(
       (candidate) => tierRank(candidate.tier) === maxTier,
     );
-    const maxScore = Math.max(
-      ...topTier.map((candidate) => effectiveCapabilityScore(candidate)),
-    );
-    survivors = topTier.filter(
-      (candidate) => effectiveCapabilityScore(candidate) === maxScore,
-    );
+    const scoreOf = (candidate: CapabilityModelRecord): number =>
+      effectiveCapabilityScore(candidate) ?? Number.NEGATIVE_INFINITY;
+    const maxScore = Math.max(...topTier.map(scoreOf));
+    survivors = topTier.filter((candidate) => scoreOf(candidate) === maxScore);
     const picked = new Set(survivors);
     downgradedRest = stage2Survivors.filter(
       (candidate) => !picked.has(candidate),
@@ -355,6 +356,9 @@ export function selectModel(
       pool: [],
       fallbacks: [],
       excluded: excluded.sort(compareOrdinalIdentity),
+      ...(options.overlays && options.overlays.length > 0
+        ? { overlays: options.overlays.map((item) => ({ ...item })) }
+        : {}),
       ...(options.full ? { providers } : {}),
     };
   }
@@ -453,6 +457,9 @@ export function selectModel(
     ...(downgraded ? { downgraded: true } : {}),
     pool: drawPool,
     fallbacks,
+    ...(options.overlays && options.overlays.length > 0
+      ? { overlays: options.overlays.map((item) => ({ ...item })) }
+      : {}),
     ...(options.full ? { excluded, providers } : {}),
   };
 }

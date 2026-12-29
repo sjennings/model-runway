@@ -489,6 +489,8 @@ export type CapabilityAxisInfo = {
   id: string;
   title: string;
   description?: string;
+  /** Optional short code supplied by an overlay's `axes` metadata. */
+  shortCode?: string;
 };
 
 /** One active model parsed from Prime Radiant `capabilities.md`. */
@@ -509,14 +511,24 @@ export type CapabilityModel = {
   recommendedEfforts?: Record<string, Effort>;
   /** Optional prose note on reasoning effort behavior from Section 3. */
   effortNote?: string;
-  /** Whether the model has open weights. */
-  openWeights: boolean;
+  /** Whether the model has open weights. Absent for overlay-only models. */
+  openWeights?: boolean;
   /** Optional open-weights parameter / RAM note (e.g. `35B <=64GB`). */
   openWeightsNote?: string;
-  /** Overall Beta-IRT rating from `overall:T(N)`. */
-  overall: CapabilityRating & { score: number };
+  /** Overall Beta-IRT rating from `overall:T(N)`. Absent for overlay-only models. */
+  overall?: CapabilityRating & { score: number };
   /** Ratings keyed by canonical axis name (always includes `global` = `overall`). */
   ratings: Record<string, CapabilityRating>;
+  /**
+   * Overlay-measured ratings per effort, then canonical axis ID. Kept separate
+   * from published `ratings`, which overlay measurements never overwrite.
+   */
+  effortRatings?: Partial<Record<Effort, Record<string, CapabilityRating>>>;
+  /**
+   * Overlay-measured average task cost (USD/task) per effort, then canonical
+   * axis ID. Applies only to the axis it was measured on.
+   */
+  effortAxisTaskCosts?: Partial<Record<Effort, Record<string, number>>>;
 };
 
 export type CapabilitiesCatalog = {
@@ -601,21 +613,22 @@ export type CapabilityModelRecord = {
   provisional: boolean;
   /** Exact Beta-IRT score on `capability` when reported (Section 1, or overall index for `global`). */
   score?: number;
-  /** Overall Beta-IRT index (`overall:T(N)` from Section 3). */
-  overallScore: number;
-  /** Overall tier (`overall:T(N)` from Section 3). */
-  overallTier: CapabilityTier;
-  /** Open-weights indicator from `capabilities.md`. */
-  openWeights: boolean;
+  /** Overall Beta-IRT index (`overall:T(N)` from Section 3); absent on overlay-only models. */
+  overallScore?: number;
+  /** Overall tier (`overall:T(N)` from Section 3); absent on overlay-only models. */
+  overallTier?: CapabilityTier;
+  /** Open-weights indicator from `capabilities.md`; absent on overlay-only models. */
+  openWeights?: boolean;
   averageTaskCost?: number;
   /** From config override `costTier`, else `blendedPrice` banded by `selection.costBands`. */
   costTier?: CostTier;
   /** 3:1 blended paid API `$/1M` tokens from `capabilities.md`. */
   blendedPrice?: number;
   /**
-   * `select` only: resolved reasoning effort snapped to what this model
-   * accepts (`null` when it accepts none). Absent when its supported efforts
-   * are unknown and `capabilities.md` makes no per-model recommendation.
+   * `select`: resolved reasoning effort snapped to what this model accepts
+   * (`null` when it accepts none), absent when efforts are unknown and no
+   * recommendation applies. `models`: the measured overlay effort of a
+   * per-measured-effort row.
    */
   effort?: Effort | null;
   band: QuotaBand;
@@ -624,6 +637,20 @@ export type CapabilityModelRecord = {
   /** Omitted when quota relationships are unavailable or unknown. */
   effective?: EffectiveAvailability;
   state: ProviderStateSummary;
+};
+
+/** Source metadata of one loaded overlay file, reported by `models` and `select`. */
+export type OverlaySourceSummary = {
+  name: string;
+  source: string;
+  updated?: string;
+};
+
+/** An overlay entry (slug, effort) that reached no launchable model. */
+export type UnmatchedOverlayEntry = {
+  slug: string;
+  effort: Effort;
+  reason?: string;
 };
 
 export type CapabilityModelsResponse = {
@@ -635,6 +662,10 @@ export type CapabilityModelsResponse = {
   models: CapabilityModelRecord[];
   /** Provider/model window scopes with no matching mapped capability model. */
   unmatchedWindowIds?: string[];
+  /** Loaded overlay sources; present only when overlays were loaded. */
+  overlays?: OverlaySourceSummary[];
+  /** Overlay entries that reached no launchable model; `--full` only. */
+  unmatchedOverlays?: UnmatchedOverlayEntry[];
   /** Present only when an explicit comparator was requested. */
   sort?: CapabilitySortResult;
   /** Full provider diagnostics, present only when `--full` is requested. */
@@ -726,4 +757,6 @@ export type SelectResponse = {
    * models it skipped, and every fail-open note. Present when the check ran.
    */
   orcaModels?: OrcaModelsReport;
+  /** Loaded overlay sources; present only when overlays were loaded. */
+  overlays?: OverlaySourceSummary[];
 };
