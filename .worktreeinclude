@@ -1,0 +1,6 @@
+# Gitignored BMad files that Orca copies into each new worktree.
+.agents/skills/bmad*
+.agents/skills/bmod*
+.claude/skills/bmad*
+.claude/skills/bmod*
+_bmad
