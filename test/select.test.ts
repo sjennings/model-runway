@@ -8,6 +8,7 @@ import {
 import { DEFAULT_SELECTION_CONFIG } from "../src/config.js";
 import type { Effort } from "../src/effort.js";
 import { withQuotaSemantics } from "../src/interpretation.js";
+import { findUnmatchedOverlayEntries } from "../src/overlays.js";
 import { getActiveProviderManifests } from "../src/providers/manifest.js";
 import { selectModel } from "../src/select.js";
 import type {
@@ -2260,5 +2261,383 @@ describe("selectModel per-effort overlay selection (REQ-11..REQ-16)", () => {
       ["claude-perm-a", "below_tier", "low"],
       ["claude-perm-a", "below_tier", "medium"],
     ]);
+  });
+
+  describe("effortIds launch ID ownership fix", () => {
+    it("point 1: an effort may use the override's own id and launches under it via selectModel", () => {
+      const catalog = effortCatalog(
+        ["- `google/gemini-q` | $4 | eff:high | overall:A(140)"],
+        {
+          "google/gemini-q": {
+            medium: { tier: "A", score: 82, taskCost: 0.4 },
+            high: { tier: "S", score: 95, taskCost: 2 },
+          },
+        },
+        { "google/gemini-q": { noPublishedSw: true } },
+      );
+      const capabilitiesConfig = {
+        modelOverrides: [
+          {
+            provider: "agy" as const,
+            slug: "google/gemini-q",
+            id: "gemini-q-high",
+            efforts: [] as Effort[],
+            effortIds: {
+              medium: "gemini-q-medium",
+              high: "gemini-q-high",
+            },
+          },
+        ],
+      };
+      const resolved = resolveProviderCapabilityModels(
+        catalog,
+        getActiveProviderManifests(),
+        capabilitiesConfig,
+      ).filter((entry) => entry.provider === "agy");
+      expect(resolved).toHaveLength(1);
+      expect(resolved[0]?.efforts).toEqual(["medium", "high"]);
+      expect(resolved[0]?.effortIds).toEqual({
+        medium: "gemini-q-medium",
+        high: "gemini-q-high",
+      });
+
+      const response = selectModel(
+        quota(laneWithRemaining("agy", 85)),
+        catalog,
+        {
+          capability: "software_eng",
+          minTier: "S",
+          seed: 1,
+          selection: ZERO_TOLERANCE,
+          capabilitiesConfig,
+        },
+      );
+      expect(response.selected).toMatchObject({
+        id: "gemini-q-high",
+        effort: "high",
+        tier: "S",
+        score: 95,
+        averageTaskCost: 2,
+      });
+
+      const explicit = selectModel(
+        quota(laneWithRemaining("agy", 85)),
+        catalog,
+        {
+          capability: "software_eng",
+          minTier: "S",
+          effort: "high",
+          seed: 1,
+          selection: ZERO_TOLERANCE,
+          capabilitiesConfig,
+        },
+      );
+      expect(explicit.selected).toMatchObject({
+        id: "gemini-q-high",
+        effort: "high",
+      });
+    });
+
+    it("point 2: base id neither claims an ID a later model needs nor causes this model to be skipped", () => {
+      // (a) Later model's base id equals first model's unused base id; and (b)
+      // later model's effort ID equals first model's unused base id. Neither may
+      // be blocked by first model's unlaunched base id.
+      const catalog = effortCatalog(
+        [
+          "- `anthropic/claude-owner-a` | $4 | eff:high | overall:A(140) | sw:B",
+          "- `anthropic/claude-owner-b` | $4 | eff:high | overall:A(140) | sw:A",
+          "- `anthropic/claude-owner-c` | $4 | eff:high | overall:A(140) | sw:A",
+        ],
+        {
+          "anthropic/claude-owner-a": {
+            medium: { tier: "B", score: 70, taskCost: 0.5 },
+          },
+          "anthropic/claude-owner-b": {
+            high: { tier: "S", score: 93, taskCost: 1 },
+          },
+          "anthropic/claude-owner-c": {
+            high: { tier: "S", score: 95, taskCost: 2 },
+          },
+        },
+      );
+
+      // A's base id is `unused-base`; A's effortIds use only `a-med`.
+      // B's base id is ALSO `unused-base` (not claimed by A, not claimed by B's effort);
+      // B's effort uses `b-high`, so B must not be skipped over base-id collision.
+      const caseB = selectModel(
+        quota(laneWithRemaining("claude", 85)),
+        catalog,
+        {
+          capability: "software_eng",
+          minTier: "S",
+          seed: 1,
+          selection: ZERO_TOLERANCE,
+          capabilitiesConfig: {
+            modelOverrides: [
+              {
+                provider: "claude",
+                slug: "anthropic/claude-owner-a",
+                id: "unused-base",
+                effortIds: { medium: "a-med" },
+              },
+              {
+                provider: "claude",
+                slug: "anthropic/claude-owner-b",
+                id: "unused-base",
+                effortIds: { high: "b-high" },
+              },
+            ],
+          },
+        },
+      );
+      expect(caseB.selected).toMatchObject({
+        slug: "anthropic/claude-owner-b",
+        id: "b-high",
+        effort: "high",
+      });
+
+      // C's effort ID IS `unused-base` (A's unlaunched base id): C may claim and
+      // launch under it.
+      const caseCCatalog = effortCatalog(
+        [
+          "- `anthropic/claude-owner-a` | $4 | eff:high | overall:A(140) | sw:B",
+          "- `anthropic/claude-owner-c` | $4 | eff:high | overall:A(140) | sw:A",
+        ],
+        {
+          "anthropic/claude-owner-a": {
+            medium: { tier: "B", score: 70, taskCost: 0.5 },
+          },
+          "anthropic/claude-owner-c": {
+            high: { tier: "S", score: 95, taskCost: 2 },
+          },
+        },
+      );
+      const caseC = selectModel(
+        quota(laneWithRemaining("claude", 85)),
+        caseCCatalog,
+        {
+          capability: "software_eng",
+          minTier: "S",
+          seed: 1,
+          selection: ZERO_TOLERANCE,
+          capabilitiesConfig: {
+            modelOverrides: [
+              {
+                provider: "claude",
+                slug: "anthropic/claude-owner-a",
+                id: "unused-base",
+                effortIds: { medium: "a-med" },
+              },
+              {
+                provider: "claude",
+                slug: "anthropic/claude-owner-c",
+                effortIds: { high: "unused-base" },
+              },
+            ],
+          },
+        },
+      );
+      expect(caseC.selected).toMatchObject({
+        slug: "anthropic/claude-owner-c",
+        id: "unused-base",
+        effort: "high",
+      });
+
+      // Contrast (Ruling 9 still applies when A's effort actually uses an ID):
+      // when A's effortIds claims `used-launch` for `low`, a later model's effort
+      // cannot claim `used-launch`.
+      const claimedCatalog = effortCatalog(
+        [
+          "- `anthropic/claude-owner-a` | $4 | eff:high | overall:A(140) | sw:A",
+          "- `anthropic/claude-owner-c` | $4 | eff:high | overall:A(140) | sw:A",
+        ],
+        {
+          "anthropic/claude-owner-a": {
+            low: { tier: "C", score: 40, taskCost: 0.1 },
+          },
+          "anthropic/claude-owner-c": {
+            high: { tier: "S", score: 95, taskCost: 1 },
+          },
+        },
+      );
+      const contrast = selectModel(
+        quota(laneWithRemaining("claude", 85)),
+        claimedCatalog,
+        {
+          capability: "software_eng",
+          minTier: "S",
+          seed: 1,
+          full: true,
+          selection: ZERO_TOLERANCE,
+          capabilitiesConfig: {
+            modelOverrides: [
+              {
+                provider: "claude",
+                slug: "anthropic/claude-owner-a",
+                effortIds: { low: "used-launch" },
+              },
+              {
+                provider: "claude",
+                slug: "anthropic/claude-owner-c",
+                effortIds: { high: "used-launch" },
+              },
+            ],
+          },
+        },
+      );
+      expect(contrast.selected).toBeNull();
+      // A still owns `used-launch` for `low`; C never offers `high` under it.
+      expect(contrast.excluded).toContainEqual(
+        expect.objectContaining({ id: "used-launch", effort: "low" }),
+      );
+      expect(
+        contrast.excluded?.some(
+          (row) => row.id === "used-launch" && row.effort === "high",
+        ),
+      ).toBe(false);
+    });
+
+    it("point 2b: base id colliding with an earlier model's claimed launch ID does not skip this model", () => {
+      const catalog = effortCatalog(
+        [
+          "- `anthropic/claude-earlier` | $4 | eff:high | overall:A(140) | sw:A",
+          "- `anthropic/claude-later` | $4 | eff:high | overall:A(140) | sw:A",
+        ],
+        {
+          "anthropic/claude-earlier": {
+            medium: { tier: "B", score: 60, taskCost: 0.2 },
+          },
+          "anthropic/claude-later": {
+            high: { tier: "S", score: 96, taskCost: 1 },
+          },
+        },
+      );
+      const response = selectModel(
+        quota(laneWithRemaining("claude", 85)),
+        catalog,
+        {
+          capability: "software_eng",
+          minTier: "S",
+          seed: 1,
+          selection: ZERO_TOLERANCE,
+          capabilitiesConfig: {
+            modelOverrides: [
+              {
+                provider: "claude",
+                slug: "anthropic/claude-earlier",
+                id: "shared-base-id",
+                efforts: ["medium"],
+              },
+              {
+                provider: "claude",
+                slug: "anthropic/claude-later",
+                id: "shared-base-id",
+                effortIds: { high: "later-free-high" },
+              },
+            ],
+          },
+        },
+      );
+      expect(response.selected).toMatchObject({
+        slug: "anthropic/claude-later",
+        id: "later-free-high",
+        effort: "high",
+      });
+    });
+
+    it("point 3: Ruling 9 stays — effort whose ID belongs to an earlier model is dropped and unmatched", () => {
+      const catalog = effortCatalog(
+        [
+          "- `anthropic/claude-first-model` | $4 | eff:high | overall:A(140) | sw:A",
+          "- `anthropic/claude-second-model` | $4 | eff:high | overall:A(140) | sw:A",
+        ],
+        {
+          "anthropic/claude-first-model": {
+            low: { tier: "C", score: 50, taskCost: 0.1 },
+          },
+          "anthropic/claude-second-model": {
+            high: { tier: "S", score: 95, taskCost: 1 },
+            medium: { tier: "A", score: 80, taskCost: 0.4 },
+          },
+        },
+      );
+      const capabilitiesConfig = {
+        modelOverrides: [
+          {
+            provider: "claude" as const,
+            slug: "anthropic/claude-first-model",
+            effortIds: { low: "first-owned-launch" },
+          },
+          {
+            provider: "claude" as const,
+            slug: "anthropic/claude-second-model",
+            id: "second-base-id",
+            effortIds: {
+              high: "first-owned-launch",
+              medium: "second-own-med",
+            },
+          },
+        ],
+      };
+      const lanes = quota(laneWithRemaining("claude", 85));
+      // Tier S: second model's high was dropped (stolen launch ID), so nothing
+      // offers S; second model's `high` effort also has no published to fall back
+      // on when filtered by supported efforts -> not offered at all.
+      const sTier = selectModel(lanes, catalog, {
+        capability: "software_eng",
+        minTier: "S",
+        seed: 1,
+        full: true,
+        selection: ZERO_TOLERANCE,
+        capabilitiesConfig,
+      });
+      const allOfferedIds = [
+        ...(sTier.selected ? [sTier.selected.id] : []),
+        ...sTier.pool.map((m) => m.id),
+        ...sTier.fallbacks.map((m) => m.id),
+      ];
+      expect(allOfferedIds).not.toContain("first-owned-launch");
+
+      // Tier A: second model is still offered for its own effort `medium` under
+      // `second-own-med`, never under `high` or `first-owned-launch`.
+      const aTier = selectModel(lanes, catalog, {
+        capability: "software_eng",
+        minTier: "A",
+        seed: 1,
+        selection: ZERO_TOLERANCE,
+        capabilitiesConfig,
+      });
+      expect(aTier.selected).toMatchObject({
+        slug: "anthropic/claude-second-model",
+        id: "second-own-med",
+        effort: "medium",
+      });
+
+      const resolved = resolveProviderCapabilityModels(
+        catalog,
+        getActiveProviderManifests(),
+        capabilitiesConfig,
+      );
+      const unmatched = findUnmatchedOverlayEntries(
+        [
+          {
+            slug: "anthropic/claude-second-model",
+            effort: "high",
+            ratings: {},
+            axisAverageTaskCost: {},
+          },
+          {
+            slug: "anthropic/claude-second-model",
+            effort: "medium",
+            ratings: {},
+            axisAverageTaskCost: {},
+          },
+        ],
+        resolved,
+      );
+      expect(unmatched.map((u) => [u.slug, u.effort])).toEqual([
+        ["anthropic/claude-second-model", "high"],
+      ]);
+    });
   });
 });

@@ -945,4 +945,101 @@ describe("select CLI with per-effort overlays and effortIds (REQ-11..REQ-16)", (
       }),
     );
   });
+
+  it("config.json effortIds may share override id so tier S selects that measured effort (select)", async () => {
+    const dir = useSandbox();
+    vi.stubEnv("MODEL_RUNWAY_OVERLAYS_DIR", join(dir, "overlay-dir"));
+    delete process.env.MODEL_RUNWAY_OVERLAYS;
+    vi.stubEnv("MODEL_RUNWAY_DISCOVERY", "0");
+    vi.stubEnv("MODEL_RUNWAY_ORCA_MODELS", "0");
+
+    const capabilitiesPath = join(dir, "capabilities.md");
+    writeFileSync(
+      capabilitiesPath,
+      [
+        "# Model Capabilities Routing Guide (`2026-12`, updated 2026-12-09)",
+        "",
+        "## 3. Active Model Quick Reference",
+        "",
+        "- `google/gemini-q` | $4 | eff:high | overall:A(140) | sw:A",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const configDir = join(dir, "config", "model-runway");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, "config.json"),
+      JSON.stringify({
+        capabilities: {
+          modelOverrides: [
+            {
+              provider: "agy",
+              slug: "google/gemini-q",
+              id: "gemini-q-high",
+              efforts: [],
+              effortIds: {
+                medium: "gemini-q-medium",
+                high: "gemini-q-high",
+              },
+            },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    const overlayPath = join(dir, "overlay.json");
+    writeFileSync(
+      overlayPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "gemini overlay",
+        source: "synthetic",
+        entries: [
+          {
+            slug: "google/gemini-q",
+            effort: "medium",
+            ratings: { software_eng: { tier: "A", score: 82 } },
+            axisAverageTaskCost: { software_eng: 0.4 },
+          },
+          {
+            slug: "google/gemini-q",
+            effort: "high",
+            ratings: { software_eng: { tier: "S", score: 95 } },
+            axisAverageTaskCost: { software_eng: 2 },
+          },
+        ],
+      }),
+      "utf8",
+    );
+    PROVIDERS.agy = stubProvider("agy", freshSurplus("agy", 85));
+
+    const response = JSON.parse(
+      await capture([
+        "select",
+        "--provider",
+        "agy",
+        "--capability",
+        "software_eng",
+        "--tier",
+        "S",
+        "--capabilities",
+        capabilitiesPath,
+        "--overlay",
+        overlayPath,
+        "--seed",
+        "1",
+        "--json",
+      ]),
+    ) as SelectResponse;
+
+    expect(response.selected).toMatchObject({
+      id: "gemini-q-high",
+      slug: "google/gemini-q",
+      effort: "high",
+      tier: "S",
+      score: 95,
+      averageTaskCost: 2,
+    });
+  });
 });

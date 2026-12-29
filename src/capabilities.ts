@@ -757,8 +757,13 @@ export function resolveProviderCapabilityModels(
         override?.id ??
         rule?.id ??
         (idFormat === "slug" ? capModel.slug : capModel.model);
-      if (seenIds.has(id)) continue;
-      seenIds.add(id);
+      // With `effortIds`, the base `id` is never launched by itself: only the
+      // effort launch IDs are claimed and checked. An effort may use `id` itself.
+      const hasEffortIds = override?.effortIds !== undefined;
+      if (!hasEffortIds) {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+      }
 
       const label = override?.label ?? id;
       const scope = override?.scope ?? rule?.scope ?? mapping?.defaultScope;
@@ -795,7 +800,6 @@ export function resolveProviderCapabilityModels(
         }
       }
 
-      seenIds.add(id);
       resolved.push({
         provider: manifest.id,
         id,

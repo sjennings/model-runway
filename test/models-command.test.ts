@@ -409,4 +409,83 @@ describe("models with effortIds overrides", () => {
     );
     expect(unmatched).toHaveLength(3);
   });
+
+  it("allows a measured effort to launch under the override's own config.json id (models)", async () => {
+    const dir = useModelsSandbox();
+    const capabilitiesPath = join(dir, "capabilities.md");
+    writeFileSync(
+      capabilitiesPath,
+      [
+        "# Model Capabilities Routing Guide (`2026-12`, updated 2026-12-09)",
+        "",
+        "## 3. Active Model Quick Reference",
+        "",
+        "- `google/gemini-q` | $4 | eff:high | overall:A(140) | sw:A",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeSandboxJson(join(dir, "config/model-runway/config.json"), {
+      capabilities: {
+        modelOverrides: [
+          {
+            provider: "agy",
+            slug: "google/gemini-q",
+            id: "gemini-q-high",
+            efforts: [],
+            effortIds: {
+              medium: "gemini-q-medium",
+              high: "gemini-q-high",
+            },
+          },
+        ],
+      },
+    });
+    const overlayPath = join(dir, "overlay.json");
+    writeSandboxJson(overlayPath, {
+      schemaVersion: 1,
+      name: "shared id overlay",
+      source: "synthetic",
+      entries: [
+        {
+          slug: "google/gemini-q",
+          effort: "medium",
+          ratings: { software_eng: { tier: "A", score: 82 } },
+        },
+        {
+          slug: "google/gemini-q",
+          effort: "high",
+          ratings: { software_eng: { tier: "S", score: 95 } },
+        },
+      ],
+    });
+    PROVIDERS.agy = stubProvider("agy", freshLane("agy", 85));
+
+    const response = JSON.parse(
+      await modelsCommand(
+        [
+          "--provider",
+          "agy",
+          "--capability",
+          "software_eng",
+          "--capabilities",
+          capabilitiesPath,
+          "--overlay",
+          overlayPath,
+          "--full",
+          "--json",
+        ],
+        { binPath: "model-runway" },
+      ),
+    ) as CapabilityModelsResponse & {
+      unmatchedOverlays?: Array<{ slug: string; effort: string }>;
+    };
+
+    expect(response.models.map((m) => [m.id, m.effort, m.tier])).toEqual([
+      ["gemini-q-high", undefined, "A"],
+      ["gemini-q-medium", "medium", "A"],
+      ["gemini-q-high", "high", "S"],
+    ]);
+    expect(response.unmatchedOverlays).toBeUndefined();
+  });
 });
