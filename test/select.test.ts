@@ -913,7 +913,7 @@ describe("selectModel 5-stage pipeline with capabilities.md", () => {
           averageTaskCost: 1,
         },
         {
-          provider: "google" as const,
+          provider: "agy" as const,
           slug: "google/gemini-z",
           averageTaskCost: 2,
         },
