@@ -6,6 +6,11 @@ import {
   type Effort,
   type EffortPolicy,
 } from "./effort.js";
+import {
+  IMPORT_BENCHMARK_FORMAT,
+  validateMinTasks,
+  validateTierCutoffs,
+} from "./benchmark-import.js";
 import { CliError } from "./errors.js";
 import {
   isProviderId,
@@ -60,6 +65,10 @@ export type QuotaFlags = {
   maxAgeSeconds?: number;
   /** `--tui` palette selection; unset defers to `MODEL_RUNWAY_THEME`, then `dark`. */
   theme?: TuiThemeSetting;
+  /** Additional overlay files from `--overlay` (models and select only). */
+  overlays?: string[];
+  /** True when `--no-overlays` is set (models and select only). */
+  noOverlays?: boolean;
 };
 
 /** Refresh bounds: fast enough to feel live, slow enough to stay polite. */
@@ -128,6 +137,13 @@ export function parseFlags(args: string[]): QuotaFlags {
   ) {
     throw new CliError(
       "--capability, --tier/--min-tier, and --capabilities are only supported by the models and select commands",
+      "VALIDATION_ERROR",
+      ["Run `model-runway models --help` or `model-runway select --help`"],
+    );
+  }
+  if (flags.overlays !== undefined || flags.noOverlays === true) {
+    throw new CliError(
+      "--overlay and --no-overlays are only supported by the models and select commands",
       "VALIDATION_ERROR",
       ["Run `model-runway models --help` or `model-runway select --help`"],
     );
@@ -531,6 +547,157 @@ export function parseRejectFlags(args: string[]): RejectFlags {
   };
 }
 
+export type ImportBenchmarkFlags = {
+  /** Positional path to the local benchmark results JSON file. */
+  file: string;
+  /** Input format (`local` only). */
+  format: string;
+  output?: string;
+  tierCutoffs?: [number, number, number];
+  minTasks?: number;
+  capabilities?: string;
+  json: boolean;
+};
+
+/**
+ * `import-benchmark <file> --format local [--output <file>]`
+ * `[--tier-cutoffs <s,a,b>] [--min-tasks <n>] [--capabilities <file|url>] [--json]`.
+ */
+export function parseImportBenchmarkFlags(
+  args: string[],
+): ImportBenchmarkFlags {
+  let file: string | undefined;
+  let format: string = IMPORT_BENCHMARK_FORMAT;
+  let output: string | undefined;
+  let tierCutoffs: [number, number, number] | undefined;
+  let minTasks: number | undefined;
+  let capabilities: string | undefined;
+  let json = false;
+
+  for (let index = 0; index < args.length; ) {
+    const arg = args[index]!;
+    if (arg === "--") {
+      index++;
+      continue;
+    }
+    if (arg === "--json") {
+      json = true;
+      index++;
+      continue;
+    }
+    const formatFlag = flagValue(args, index, "--format");
+    if (formatFlag) {
+      const value = requireValue(
+        "--format",
+        formatFlag.value,
+        `"${IMPORT_BENCHMARK_FORMAT}" (the only supported format)`,
+      );
+      if (value !== IMPORT_BENCHMARK_FORMAT) {
+        throw new CliError(
+          `Unsupported --format "${value}": only "local" is supported (pass --format local)`,
+          "VALIDATION_ERROR",
+          ["Pass --format local, or omit --format to use local"],
+        );
+      }
+      format = value;
+      index += formatFlag.consumed;
+      continue;
+    }
+    const outputFlag = flagValue(args, index, "--output");
+    if (outputFlag) {
+      output = requireValue(
+        "--output",
+        outputFlag.value,
+        "an output file path",
+      );
+      index += outputFlag.consumed;
+      continue;
+    }
+    const cutoffsFlag = flagValue(args, index, "--tier-cutoffs");
+    if (cutoffsFlag) {
+      const value = requireValue(
+        "--tier-cutoffs",
+        cutoffsFlag.value,
+        "three comma-separated numbers from 0 to 100 (for example 85,70,50)",
+      );
+      const parts = value.split(/[\s,]+/);
+      if (parts.some((part) => part === "")) {
+        throw new CliError(
+          `--tier-cutoffs must be three comma-separated numbers (got "${value}")`,
+          "VALIDATION_ERROR",
+          ["Example: --tier-cutoffs 85,70,50"],
+        );
+      }
+      const numbers = parts.map((part) => {
+        if (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(part)) {
+          throw new CliError(
+            `--tier-cutoffs values must be numbers (got "${part}")`,
+            "VALIDATION_ERROR",
+            ["Example: --tier-cutoffs 85,70,50"],
+          );
+        }
+        return Number(part);
+      });
+      tierCutoffs = validateTierCutoffs(numbers);
+      index += cutoffsFlag.consumed;
+      continue;
+    }
+    const minTasksFlag = flagValue(args, index, "--min-tasks");
+    if (minTasksFlag) {
+      const value = requireValue(
+        "--min-tasks",
+        minTasksFlag.value,
+        "an integer of at least 1",
+      );
+      if (!/^\d+$/.test(value)) {
+        throw new CliError(
+          `--min-tasks requires an integer of at least 1 (got "${value}")`,
+          "VALIDATION_ERROR",
+          ["Example: --min-tasks 10"],
+        );
+      }
+      minTasks = validateMinTasks(Number(value));
+      index += minTasksFlag.consumed;
+      continue;
+    }
+    const capabilitiesFlag = flagValue(args, index, "--capabilities");
+    if (capabilitiesFlag) {
+      capabilities = parseTextValue(
+        capabilitiesFlag.value,
+        capabilitiesFlag.consumed === 2,
+        CAPABILITIES_VALUE,
+      );
+      index += capabilitiesFlag.consumed;
+      continue;
+    }
+    if (!arg.startsWith("-") && file === undefined) {
+      file = arg;
+      index++;
+      continue;
+    }
+    throw new CliError(`unknown argument: ${arg}`, "VALIDATION_ERROR", [
+      "Run `model-runway import-benchmark <file> --format local [--json]`",
+    ]);
+  }
+
+  if (file === undefined) {
+    throw new CliError(
+      "import-benchmark requires a results file argument",
+      "VALIDATION_ERROR",
+      ["Run `model-runway import-benchmark <file> --format local`"],
+    );
+  }
+  return {
+    file,
+    format,
+    ...(output !== undefined ? { output } : {}),
+    ...(tierCutoffs !== undefined ? { tierCutoffs } : {}),
+    ...(minTasks !== undefined ? { minTasks } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
+    json,
+  };
+}
+
 /** `reservations [--json]` and `rejections [--json]`. */
 export function parseListFlags(
   args: string[],
@@ -598,6 +765,8 @@ function parseCommonFlags(
   let allowStale = false;
   let minRunwaySeconds: number | undefined;
   let seed: number | undefined;
+  let overlays: string[] | undefined;
+  let noOverlays = false;
 
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
@@ -732,6 +901,25 @@ function parseCommonFlags(
       minRunwaySeconds = parseMinRunwayValue(arg.slice("--min-runway=".length));
       continue;
     }
+    if (arg === "--overlay") {
+      const value = parseTextValue(args[index + 1], true, OVERLAY_VALUE);
+      overlays = [...(overlays ?? []), value];
+      index++;
+      continue;
+    }
+    if (arg.startsWith("--overlay=")) {
+      const value = parseTextValue(
+        arg.slice("--overlay=".length),
+        false,
+        OVERLAY_VALUE,
+      );
+      overlays = [...(overlays ?? []), value];
+      continue;
+    }
+    if (arg === "--no-overlays") {
+      noOverlays = true;
+      continue;
+    }
     if (arg === "--seed") {
       seed = parseSeedValue(args[index + 1]);
       index++;
@@ -796,6 +984,16 @@ function parseCommonFlags(
     );
   }
 
+  if (noOverlays && overlays !== undefined && overlays.length > 0) {
+    throw new CliError(
+      "--no-overlays cannot be combined with --overlay",
+      "VALIDATION_ERROR",
+      [
+        "Pass --no-overlays to load no overlays, or --overlay <file> to load specific overlays",
+      ],
+    );
+  }
+
   const { providers, namedProviders } = parseProviderScope(
     providerValues,
     defaultProviders,
@@ -821,6 +1019,8 @@ function parseCommonFlags(
     ...(capability !== undefined ? { capability } : {}),
     ...(minTier !== undefined ? { minTier } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
+    ...(overlays !== undefined ? { overlays } : {}),
+    ...(noOverlays ? { noOverlays: true } : {}),
     allowDowngrade,
     allowStale,
     ...(minRunwaySeconds !== undefined ? { minRunwaySeconds } : {}),
@@ -939,6 +1139,11 @@ function parseSortValue(value: string | undefined): CapabilitySortKey {
 const CAPABILITY_VALUE = {
   message: "--capability requires a capability axis name",
   hint: "Pass --capability=<axis> (e.g. software_eng, architecture, terminal_ops, global)",
+} as const;
+
+const OVERLAY_VALUE = {
+  message: "--overlay requires a path to an overlay JSON file",
+  hint: "Pass --overlay=<file> if the path begins with --",
 } as const;
 
 const CAPABILITIES_VALUE = {

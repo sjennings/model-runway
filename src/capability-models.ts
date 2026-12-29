@@ -14,6 +14,12 @@ import {
   resolveCostTier,
   type CostBands,
 } from "./cost-tier.js";
+import { EFFORT_LADDER, type Effort } from "./effort.js";
+import {
+  findUnmatchedOverlayEntries,
+  isEffortSupported,
+  type MergedOverlayEntry,
+} from "./overlays.js";
 import {
   compareModelIdentity,
   compareModelsByRunway,
@@ -30,11 +36,14 @@ import {
   SELECTION_SCALAR_KEY,
   type CapabilitiesCatalog,
   type CapabilitiesSourceSummary,
+  type CapabilityModel,
   type CapabilityModelRecord,
   type CapabilityModelsResponse,
+  type CapabilityRating,
   type CapabilitySortKey,
   type CapabilityTier,
   type EffectiveAvailability,
+  type OverlaySourceSummary,
   type ProviderQuota,
   type QuotaBand,
   type QuotaResponse,
@@ -49,11 +58,21 @@ type CapabilityComparator = {
   tieKey: (model: CapabilityModelRecord) => string;
 };
 
-/** Effective numeric score for sorting/ranking within a capability axis. */
+/** Effective numeric score for sorting/ranking within a capability axis, if any. */
 export function effectiveCapabilityScore(
   model: Pick<CapabilityModelRecord, "score" | "overallScore">,
-): number {
+): number | undefined {
   return model.score ?? model.overallScore;
+}
+
+function compareOptionalScoreDesc(
+  left: number | undefined,
+  right: number | undefined,
+): number {
+  if (left !== undefined && right !== undefined) return right - left;
+  if (left !== undefined) return -1;
+  if (right !== undefined) return 1;
+  return 0;
 }
 
 /** Compare two records by capability strength (tier desc, non-provisional first, score desc). */
@@ -70,7 +89,10 @@ export function compareCapabilityDesc(
   return (
     tierRank(right.tier) - tierRank(left.tier) ||
     Number(left.provisional) - Number(right.provisional) ||
-    effectiveCapabilityScore(right) - effectiveCapabilityScore(left)
+    compareOptionalScoreDesc(
+      effectiveCapabilityScore(left),
+      effectiveCapabilityScore(right),
+    )
   );
 }
 
@@ -80,15 +102,18 @@ const CAPABILITY_COMPARATORS: Readonly<
   tier: {
     compare: compareCapabilityDesc,
     tieKey: (model) =>
-      `${model.tier}:${model.provisional ? "p" : "c"}:${effectiveCapabilityScore(model)}`,
+      `${model.tier}:${model.provisional ? "p" : "c"}:${effectiveCapabilityScore(model) ?? "none"}`,
   },
   score: {
     compare: (left, right) =>
-      effectiveCapabilityScore(right) - effectiveCapabilityScore(left) ||
+      compareOptionalScoreDesc(
+        effectiveCapabilityScore(left),
+        effectiveCapabilityScore(right),
+      ) ||
       tierRank(right.tier) - tierRank(left.tier) ||
       Number(left.provisional) - Number(right.provisional),
     tieKey: (model) =>
-      `${effectiveCapabilityScore(model)}:${model.tier}:${model.provisional ? "p" : "c"}`,
+      `${effectiveCapabilityScore(model) ?? "none"}:${model.tier}:${model.provisional ? "p" : "c"}`,
   },
   runway: {
     compare: compareModelsByRunway,
@@ -169,8 +194,8 @@ export function classifyQuotaBand(
 /**
  * Join a resolved capability model entry to a provider lane's effective
  * availability in order:
- * explicit `scope` -> `windowIds` -> auto `model:<id>` match -> account scope
- * (`all_models` or `all_products`).
+ * explicit `scope` -> `windowIds` -> auto `model:<launch id>` match -> auto
+ * `model:<base id>` match -> account scope (`all_models` or `all_products`).
  *
  * When `entry.explicitJoin` is true (a user override asserted a specific
  * `scope` or `windowIds`), an unmatched join returns `undefined` rather than
@@ -179,6 +204,7 @@ export function classifyQuotaBand(
 export function resolveModelAvailability(
   entry: ResolvedCapabilityModel,
   provider: ProviderQuota,
+  launchId?: string,
 ): EffectiveAvailability | undefined {
   const availability = provider.quotaSemantics?.effectiveAvailability ?? [];
   if (availability.length === 0) return undefined;
@@ -195,8 +221,17 @@ export function resolveModelAvailability(
 
   if (entry.explicitJoin) return undefined;
 
-  const autoModelScope = matchScope(availability, `model:${entry.id}`);
-  if (autoModelScope) return autoModelScope;
+  const effectiveLaunchId = launchId ?? entry.id;
+  const launchModelScope = matchScope(
+    availability,
+    `model:${effectiveLaunchId}`,
+  );
+  if (launchModelScope) return launchModelScope;
+
+  if (effectiveLaunchId !== entry.id) {
+    const baseModelScope = matchScope(availability, `model:${entry.id}`);
+    if (baseModelScope) return baseModelScope;
+  }
 
   return accountScope(provider);
 }
@@ -235,7 +270,14 @@ function unmatchedModelWindowIds(
   const knownScopes = new Set<string>();
   for (const entry of resolvedModels) {
     if (entry.provider !== provider.provider) continue;
-    knownScopes.add(`model:${entry.id.toLowerCase()}`);
+    knownScopes.add(normalizedModelScope(`model:${entry.id}`).toLowerCase());
+    for (const launchId of Object.values(entry.effortIds ?? {})) {
+      if (launchId !== undefined) {
+        knownScopes.add(
+          normalizedModelScope(`model:${launchId}`).toLowerCase(),
+        );
+      }
+    }
     if (entry.scope)
       knownScopes.add(normalizedModelScope(entry.scope).toLowerCase());
     for (const windowId of entry.windowIds ?? []) {
@@ -258,6 +300,52 @@ function unmatchedModelWindowIds(
     );
 }
 
+/** A specific measured effort's rating to render in a `models` row. */
+export type CapabilityMeasurement = {
+  effort: Effort;
+  rating: CapabilityRating;
+  averageTaskCost?: number;
+};
+
+function measuredEffortMeasurements(
+  model: CapabilityModel,
+  capability: string,
+  supportedEfforts: readonly Effort[] | undefined,
+  minTier: CapabilityTier | undefined,
+): CapabilityMeasurement[] {
+  const effortRatings = model.effortRatings;
+  if (!effortRatings) return [];
+  const efforts = (Object.keys(effortRatings) as Effort[]).filter(
+    (effort) =>
+      effortRatings[effort]?.[capability] !== undefined &&
+      isEffortSupported(effort, supportedEfforts),
+  );
+  efforts.sort(
+    (left, right) => EFFORT_LADDER.indexOf(left) - EFFORT_LADDER.indexOf(right),
+  );
+  const result: CapabilityMeasurement[] = [];
+  for (const effort of efforts) {
+    const rating = effortRatings[effort]![capability]!;
+    if (minTier !== undefined && !meetsTier(rating.tier, minTier)) continue;
+    const taskCost = model.effortAxisTaskCosts?.[effort]?.[capability];
+    result.push({
+      effort,
+      rating,
+      ...(taskCost !== undefined ? { averageTaskCost: taskCost } : {}),
+    });
+  }
+  return result;
+}
+
+function compareRowEffort(
+  left: Effort | null | undefined,
+  right: Effort | null | undefined,
+): number {
+  const rank = (effort: Effort | null | undefined): number =>
+    effort ? EFFORT_LADDER.indexOf(effort) : -1;
+  return rank(left) - rank(right);
+}
+
 export function createCapabilityModelsResponse(
   quota: QuotaResponse,
   catalog: CapabilitiesCatalog,
@@ -270,6 +358,8 @@ export function createCapabilityModelsResponse(
     manifests?: readonly ProviderManifest[];
     capabilitiesConfig?: UserCapabilitiesConfig;
     resolvedModels?: readonly ResolvedCapabilityModel[];
+    overlays?: readonly OverlaySourceSummary[];
+    overlayEntries?: readonly MergedOverlayEntry[];
   } = {},
 ): CapabilityModelsResponse {
   const capability = normalizeCapabilityAxis(options.capability ?? "global");
@@ -295,33 +385,75 @@ export function createCapabilityModelsResponse(
   const models = providers
     .flatMap((provider) =>
       resolvedModels
-        .filter((entry) => {
-          if (entry.provider !== provider.provider) return false;
+        .filter((entry) => entry.provider === provider.provider)
+        .flatMap((entry) => {
+          // Published row first (no `effort`), then one row per supported
+          // measured effort; `--tier` applies to each row independently.
+          const rows: Array<{
+            baseId: string;
+            row: CapabilityModelRecord;
+          }> = [];
           const rating = entry.model.ratings[capability];
-          if (!rating) return false;
           if (
-            options.minTier !== undefined &&
-            !meetsTier(rating.tier, options.minTier)
+            rating &&
+            (options.minTier === undefined ||
+              meetsTier(rating.tier, options.minTier))
           ) {
-            return false;
+            rows.push({
+              baseId: entry.id,
+              row: buildCapabilityModelRecord(
+                entry,
+                provider,
+                capability,
+                bands,
+                selection.costBands,
+              ),
+            });
           }
-          return true;
-        })
-        .map((entry) =>
-          buildCapabilityModelRecord(
-            entry,
-            provider,
+          const supportedEfforts =
+            entry.efforts ??
+            (entry.effortIds
+              ? (Object.keys(entry.effortIds) as Effort[])
+              : undefined);
+          const measured = measuredEffortMeasurements(
+            entry.model,
             capability,
-            bands,
-            selection.costBands,
-          ),
-        ),
+            supportedEfforts,
+            options.minTier,
+          );
+          for (const measurement of measured) {
+            rows.push({
+              baseId: entry.id,
+              row: buildCapabilityModelRecord(
+                entry,
+                provider,
+                capability,
+                bands,
+                selection.costBands,
+                measurement,
+              ),
+            });
+          }
+          return rows;
+        }),
     )
-    .sort(compareModelIdentity);
+    .sort(
+      (left, right) =>
+        left.row.provider.localeCompare(right.row.provider) ||
+        (left.row.accountKey ?? "").localeCompare(right.row.accountKey ?? "") ||
+        left.baseId.localeCompare(right.baseId) ||
+        compareRowEffort(left.row.effort, right.row.effort) ||
+        compareModelIdentity(left.row, right.row),
+    )
+    .map(({ row }) => row);
 
   const unmatchedWindowIds = providers.flatMap((provider) =>
     unmatchedModelWindowIds(provider, resolvedModels),
   );
+  const unmatchedOverlays =
+    options.full && options.overlayEntries
+      ? findUnmatchedOverlayEntries(options.overlayEntries, resolvedModels)
+      : [];
 
   const base = {
     generatedAt: quota.generatedAt,
@@ -330,6 +462,10 @@ export function createCapabilityModelsResponse(
     capability,
     ...(options.minTier !== undefined ? { minTier: options.minTier } : {}),
     ...(unmatchedWindowIds.length > 0 ? { unmatchedWindowIds } : {}),
+    ...(options.overlays && options.overlays.length > 0
+      ? { overlays: options.overlays.map((item) => ({ ...item })) }
+      : {}),
+    ...(unmatchedOverlays.length > 0 ? { unmatchedOverlays } : {}),
   };
 
   if (!options.sort) {
@@ -343,7 +479,9 @@ export function createCapabilityModelsResponse(
   const comparator = CAPABILITY_COMPARATORS[options.sort];
   const sorted = [...models].sort(
     (left, right) =>
-      comparator.compare(left, right) || compareModelIdentity(left, right),
+      comparator.compare(left, right) ||
+      compareModelIdentity(left, right) ||
+      compareRowEffort(left.effort, right.effort),
   );
   return {
     ...base,
@@ -362,9 +500,20 @@ export function buildCapabilityModelRecord(
   capability: string,
   bands: SpendPriorityBands,
   costBands: CostBands = DEFAULT_COST_BANDS,
+  measurement?: CapabilityMeasurement,
+  launchId?: string,
 ): CapabilityModelRecord {
-  const effective = resolveModelAvailability(entry, provider);
-  const rating = entry.model.ratings[capability]!;
+  const resolvedLaunchId =
+    launchId ??
+    (measurement !== undefined
+      ? entry.effortIds?.[measurement.effort]
+      : undefined) ??
+    entry.id;
+  const effective = resolveModelAvailability(entry, provider, resolvedLaunchId);
+  const rating = measurement?.rating ?? entry.model.ratings[capability]!;
+  const averageTaskCost = measurement
+    ? (measurement.averageTaskCost ?? entry.averageTaskCost)
+    : entry.averageTaskCost;
   // An unmatched explicit join reports no effective scope (never the account's
   // figures), but an exhausted account scope bounds every model on the lane,
   // so it is evidence the model cannot run: report `exhausted`.
@@ -380,19 +529,24 @@ export function buildCapabilityModelRecord(
   return {
     provider: entry.provider,
     ...(provider.accountKey ? { accountKey: provider.accountKey } : {}),
-    id: entry.id,
+    id: resolvedLaunchId,
     slug: entry.slug,
     label: entry.label,
     capability,
     tier: rating.tier,
     provisional: rating.provisional,
     ...(rating.score !== undefined ? { score: rating.score } : {}),
-    overallScore: entry.model.overall.score,
-    overallTier: entry.model.overall.tier,
-    openWeights: entry.model.openWeights,
-    ...(entry.averageTaskCost !== undefined
-      ? { averageTaskCost: entry.averageTaskCost }
+    ...(entry.model.overall !== undefined
+      ? {
+          overallScore: entry.model.overall.score,
+          overallTier: entry.model.overall.tier,
+        }
       : {}),
+    ...(entry.model.openWeights !== undefined
+      ? { openWeights: entry.model.openWeights }
+      : {}),
+    ...(measurement !== undefined ? { effort: measurement.effort } : {}),
+    ...(averageTaskCost !== undefined ? { averageTaskCost } : {}),
     ...resolveCostTier(
       {
         ...(entry.costTier !== undefined ? { costTier: entry.costTier } : {}),

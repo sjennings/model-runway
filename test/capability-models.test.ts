@@ -379,3 +379,137 @@ describe("createCapabilityModelsResponse", () => {
     ).toEqual(["acct-a", "acct-b"]);
   });
 });
+
+describe("launch-ID quota scopes (effortIds)", () => {
+  function launchScopeLane(opts: {
+    baseRem?: number;
+    medRem?: number;
+    highRem?: number;
+  }) {
+    const modelWindow = (id: string, rem: number) => ({
+      id,
+      label: id,
+      kind: "model" as const,
+      percentRemaining: rem,
+      percentUsed: 100 - rem,
+      windowSeconds: 7 * 86_400,
+      resetsAt: "2026-12-17T12:00:00.000Z",
+    });
+    const windows: ProviderQuota["windows"] = [
+      {
+        id: "five_hour",
+        label: "session",
+        kind: "session",
+        percentRemaining: 90,
+        percentUsed: 10,
+        windowSeconds: 18_000,
+        resetsAt: "2026-12-10T15:00:00.000Z",
+      },
+      ...(opts.baseRem !== undefined
+        ? [modelWindow("model:base-model", opts.baseRem)]
+        : []),
+      ...(opts.medRem !== undefined
+        ? [modelWindow("model:launch-med", opts.medRem)]
+        : []),
+      ...(opts.highRem !== undefined
+        ? [modelWindow("model:launch-high", opts.highRem)]
+        : []),
+    ];
+    return withQuotaSemantics(
+      {
+        provider: "claude",
+        label: "Claude",
+        windows,
+        state: { status: "fresh", stale: false },
+      },
+      GENERATED_AT,
+    );
+  }
+
+  const entry = {
+    provider: "claude" as const,
+    id: "base-model",
+    label: "base-model",
+    slug: "anthropic/claude-eff-quota",
+    model: {
+      slug: "anthropic/claude-eff-quota",
+      lab: "anthropic",
+      model: "claude-eff-quota",
+      ratings: {
+        software_eng: { tier: "A" as const, score: 80, provisional: false },
+      },
+      effortRatings: {
+        medium: {
+          software_eng: { tier: "A" as const, score: 82, provisional: false },
+        },
+        high: {
+          software_eng: { tier: "A" as const, score: 90, provisional: false },
+        },
+      },
+    },
+    effortIds: { medium: "launch-med", high: "launch-high" },
+  };
+
+  it("resolveModelAvailability prefers launch scope over base ID and account scope, after explicit joins", () => {
+    const lane = launchScopeLane({ baseRem: 80, medRem: 35, highRem: 10 });
+    const byLaunch = resolveModelAvailability(entry, lane, "launch-med");
+    expect(byLaunch?.scope).toBe("model:launch-med");
+    expect(byLaunch?.effectivePercentRemaining).toBe(35);
+
+    const baseFallback = resolveModelAvailability(
+      entry,
+      launchScopeLane({ baseRem: 80 }),
+      "launch-med",
+    );
+    expect(baseFallback?.scope).toBe("model:base-model");
+
+    const accountFallback = resolveModelAvailability(
+      entry,
+      launchScopeLane({}),
+      "launch-med",
+    );
+    expect(accountFallback?.scope).toBe("all_models");
+
+    const explicit = {
+      ...entry,
+      scope: "model:launch-high",
+      explicitJoin: true,
+    };
+    expect(resolveModelAvailability(explicit, lane, "launch-med")?.scope).toBe(
+      "model:launch-high",
+    );
+    const missingExplicit = {
+      ...entry,
+      scope: "model:missing-explicit",
+      explicitJoin: true,
+    };
+    expect(
+      resolveModelAvailability(missingExplicit, lane, "launch-med"),
+    ).toBeUndefined();
+  });
+
+  it("models rows join effort launch scopes and unmatchedWindowIds knows effort launch IDs", () => {
+    const lane = launchScopeLane({ baseRem: 85, medRem: 40, highRem: 0 });
+    const response = createCapabilityModelsResponse(
+      { generatedAt: GENERATED_AT, schemaVersion: 5, providers: [lane] },
+      CATALOG,
+      {
+        capability: "software_eng",
+        resolvedModels: [entry],
+      },
+    );
+    const medRow = response.models.find((row) => row.effort === "medium");
+    const highRow = response.models.find((row) => row.effort === "high");
+    expect(medRow).toMatchObject({
+      id: "launch-med",
+      quotaScopes: ["model:launch-med"],
+    });
+    expect(medRow?.effective?.effectivePercentRemaining).toBe(40);
+    expect(highRow).toMatchObject({
+      id: "launch-high",
+      quotaScopes: ["model:launch-high"],
+      band: "exhausted",
+    });
+    expect(response.unmatchedWindowIds).toBeUndefined();
+  });
+});

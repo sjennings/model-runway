@@ -5,17 +5,18 @@ import {
   parseModelsFlags,
   parseSelectFlags,
   parseListFlags,
+  parseImportBenchmarkFlags,
   parseRejectFlags,
   parseReleaseFlags,
   readMaxAgeEnv,
   parseThemeValue,
   type QuotaFlags,
 } from "./args.js";
+import { importBenchmark } from "./benchmark-import.js";
 import {
   availableCapabilityAxes,
   capabilityProvidersFor,
   loadCapabilities,
-  normalizeCapabilityAxis,
   resolveProviderCapabilityModels,
   type ResolvedCapabilityModel,
 } from "./capabilities.js";
@@ -24,6 +25,14 @@ import {
   createCapabilityModelsResponse,
 } from "./capability-models.js";
 import { loadModelRunwayConfig, type ModelRunwayConfig } from "./config.js";
+import type { Effort } from "./effort.js";
+import {
+  isEffortSupported,
+  loadOverlays,
+  mergeOverlaysIntoCatalog,
+  resolveOverlayCapabilityAxis,
+  type LoadedOverlays,
+} from "./overlays.js";
 import {
   fetchLockPathFor,
   isSnapshotFile,
@@ -57,6 +66,7 @@ import {
   quotaJsonReport,
   redactedResponse,
   renderAuthToon,
+  renderBenchmarkImportToon,
   renderCapabilityModelsToon,
   renderQuotaToon,
   renderSelectToon,
@@ -356,11 +366,12 @@ async function loadQuota(
 /**
  * Load `capabilities.md`, user config, and manifest-resolved models for a
  * capability command (`models` and `select`), failing loudly when no mapped
- * model is rated on `capability`.
+ * model is rated on `capability` unless a loaded overlay rates `capability`.
  */
 async function loadCapabilityContext(
   capabilitiesFlag: string | undefined,
   rawCapability: string,
+  overlayFlags?: { overlays?: string[]; noOverlays?: boolean },
 ): Promise<{
   config: ModelRunwayConfig;
   catalog: CapabilitiesCatalog;
@@ -368,9 +379,10 @@ async function loadCapabilityContext(
   resolvedModels: ResolvedCapabilityModel[];
   capability: string;
   allCapabilityProviders: ProviderId[];
+  loadedOverlays: LoadedOverlays;
 }> {
   const config = loadModelRunwayConfig();
-  const catalog = await loadCapabilities({
+  const baseCatalog = await loadCapabilities({
     ...(capabilitiesFlag !== undefined ? { source: capabilitiesFlag } : {}),
     ...(config.capabilities.source !== undefined
       ? { configSource: config.capabilities.source }
@@ -379,7 +391,22 @@ async function loadCapabilityContext(
       ? { ttlSeconds: config.capabilities.ttlSeconds }
       : {}),
   });
-  const capability = normalizeCapabilityAxis(rawCapability);
+  const loadedOverlays = loadOverlays({
+    ...(config.capabilities.overlays !== undefined
+      ? { configOverlays: config.capabilities.overlays }
+      : {}),
+    ...(overlayFlags?.overlays !== undefined
+      ? { overlayFiles: overlayFlags.overlays }
+      : {}),
+    ...(overlayFlags?.noOverlays !== undefined
+      ? { noOverlays: overlayFlags.noOverlays }
+      : {}),
+  });
+  const catalog = mergeOverlaysIntoCatalog(baseCatalog, loadedOverlays);
+  const capability = resolveOverlayCapabilityAxis(
+    rawCapability,
+    loadedOverlays.shortCodes,
+  );
   const manifests = getActiveProviderManifests();
   const resolvedModels = resolveProviderCapabilityModels(
     catalog,
@@ -391,8 +418,14 @@ async function loadCapabilityContext(
     capability,
     manifests,
   );
-  if (allCapabilityProviders.length === 0) {
+  const overlayRatesAxis = loadedOverlays.entries.some((item) =>
+    Object.hasOwn(item.ratings, capability),
+  );
+  if (allCapabilityProviders.length === 0 && !overlayRatesAxis) {
     const available = availableCapabilityAxes(catalog);
+    for (const code of Object.keys(loadedOverlays.shortCodes).sort()) {
+      if (!available.includes(code)) available.push(code);
+    }
     const uncalibrated =
       catalog.uncalibratedAxes?.includes(capability) ?? false;
     const hints: string[] = [];
@@ -421,6 +454,7 @@ async function loadCapabilityContext(
     resolvedModels,
     capability,
     allCapabilityProviders,
+    loadedOverlays,
   };
 }
 
@@ -473,13 +507,17 @@ export async function modelsCommand(
     resolvedModels,
     capability,
     allCapabilityProviders,
+    loadedOverlays,
   } = await loadCapabilityContext(
     flags.capabilities,
     flags.capability ?? "global",
+    flags,
   );
 
   let targetProviders: ProviderId[];
-  if (flags.namedProviders) {
+  if (allCapabilityProviders.length === 0) {
+    targetProviders = [];
+  } else if (flags.namedProviders) {
     targetProviders = intersectProviders(
       flags.providers,
       allCapabilityProviders,
@@ -495,7 +533,10 @@ export async function modelsCommand(
     targetProviders = allCapabilityProviders;
   }
 
-  const quota = await fetchCapabilityQuota(flags, targetProviders);
+  const quota =
+    targetProviders.length === 0
+      ? { generatedAt: nowIso(), schemaVersion: 5 as const, providers: [] }
+      : await fetchCapabilityQuota(flags, targetProviders);
   const response = createCapabilityModelsResponse(quota, catalog, {
     capability,
     ...(flags.minTier !== undefined ? { minTier: flags.minTier } : {}),
@@ -505,9 +546,13 @@ export async function modelsCommand(
     manifests,
     capabilitiesConfig: config.capabilities,
     resolvedModels,
+    overlays: loadedOverlays.summaries,
+    overlayEntries: loadedOverlays.entries,
   });
 
-  if (quota.providers.every(isFailed)) process.exitCode = 1;
+  if (targetProviders.length > 0 && quota.providers.every(isFailed)) {
+    process.exitCode = 1;
+  }
   return flags.json
     ? JSON.stringify(response, null, 2)
     : renderCapabilityModelsToon(response, binPath, flags.full);
@@ -526,7 +571,8 @@ export async function selectCommand(
     resolvedModels,
     capability,
     allCapabilityProviders,
-  } = await loadCapabilityContext(flags.capabilities, flags.capability);
+    loadedOverlays,
+  } = await loadCapabilityContext(flags.capabilities, flags.capability, flags);
 
   const eligibleProviders = flags.allowDowngrade
     ? allCapabilityProviders
@@ -538,7 +584,9 @@ export async function selectCommand(
       );
 
   let targetProviders: ProviderId[];
-  if (flags.namedProviders) {
+  if (allCapabilityProviders.length === 0) {
+    targetProviders = [];
+  } else if (flags.namedProviders) {
     targetProviders = intersectProviders(flags.providers, eligibleProviders);
     if (targetProviders.length === 0) {
       if (
@@ -584,14 +632,38 @@ export async function selectCommand(
   // capability whose provider lane was probed. Each needed Orca agent is
   // queried once; a failed query fails open.
   const probed = new Set(quota.providers.map((provider) => provider.provider));
+  const orcaCandidateIds = new Map<
+    string,
+    { provider: ProviderId; id: string }
+  >();
+  for (const entry of resolvedModels) {
+    if (!probed.has(entry.provider)) continue;
+    const hasPublished = entry.model.ratings[capability] !== undefined;
+    const supportedEfforts =
+      entry.efforts ??
+      (entry.effortIds
+        ? (Object.keys(entry.effortIds) as Effort[])
+        : undefined);
+    const hasSupportedMeasured = (
+      Object.keys(entry.model.effortRatings ?? {}) as Effort[]
+    ).some(
+      (effort) =>
+        entry.model.effortRatings?.[effort]?.[capability] !== undefined &&
+        isEffortSupported(effort, supportedEfforts),
+    );
+    if (!hasPublished && !hasSupportedMeasured) continue;
+    const launchIds = entry.effortIds
+      ? Object.values(entry.effortIds)
+      : [entry.id];
+    for (const id of launchIds) {
+      orcaCandidateIds.set(`${entry.provider}\0${id}`, {
+        provider: entry.provider,
+        id,
+      });
+    }
+  }
   const orcaCheck = await checkOrcaLaunchable({
-    models: resolvedModels
-      .filter(
-        (entry) =>
-          probed.has(entry.provider) &&
-          entry.model.ratings[capability] !== undefined,
-      )
-      .map((entry) => ({ provider: entry.provider, id: entry.id })),
+    models: [...orcaCandidateIds.values()],
     settings: {
       ...config.orcaModels,
       enabled:
@@ -615,6 +687,7 @@ export async function selectCommand(
       manifests,
       capabilitiesConfig: config.capabilities,
       resolvedModels,
+      overlays: loadedOverlays.summaries,
       // The requested scope, so models on providers that were never probed
       // (none clears `minTier`) still report `below_tier`.
       unprobedScope: requestedScope,
@@ -718,6 +791,39 @@ function ledgerError(error: unknown): unknown {
     );
   }
   return error;
+}
+
+export async function importBenchmarkCommand(
+  args: string[],
+  context?: QuotaContext,
+): Promise<string> {
+  const flags = parseImportBenchmarkFlags(args);
+  const config = loadModelRunwayConfig();
+  const result = await importBenchmark({
+    file: flags.file,
+    format: flags.format,
+    ...(flags.output !== undefined ? { output: flags.output } : {}),
+    ...(flags.tierCutoffs !== undefined
+      ? { tierCutoffs: flags.tierCutoffs }
+      : {}),
+    ...(flags.minTasks !== undefined ? { minTasks: flags.minTasks } : {}),
+    ...(flags.capabilities !== undefined
+      ? { capabilities: flags.capabilities }
+      : {}),
+    capabilitiesConfig: {
+      ...(config.capabilities.source !== undefined
+        ? { source: config.capabilities.source }
+        : {}),
+      ...(config.capabilities.ttlSeconds !== undefined
+        ? { ttlSeconds: config.capabilities.ttlSeconds }
+        : {}),
+    },
+    ...(config.capabilities.overlays !== undefined
+      ? { configOverlays: config.capabilities.overlays }
+      : {}),
+  });
+  if (flags.json) return JSON.stringify(result, null, 2);
+  return renderBenchmarkImportToon(result, context?.binPath ?? "model-runway");
 }
 
 export function releaseCommand(args: string[]): string {

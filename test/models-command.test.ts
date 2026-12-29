@@ -1,5 +1,7 @@
-import { resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseModelsFlags } from "../src/args.js";
 import { main } from "../src/cli.js";
 import { modelsCommand } from "../src/commands.js";
@@ -13,11 +15,34 @@ import type {
 
 const FIXTURE_PATH = resolve(import.meta.dirname, "fixtures/capabilities.md");
 const originalProviders = { ...PROVIDERS };
+const originalEnv = { ...process.env };
+let sandboxDir: string | undefined;
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   Object.assign(PROVIDERS, originalProviders);
+  for (const key of Object.keys(process.env)) {
+    if (!(key in originalEnv)) delete process.env[key];
+  }
+  Object.assign(process.env, originalEnv);
+  if (sandboxDir) rmSync(sandboxDir, { recursive: true, force: true });
+  sandboxDir = undefined;
   process.exitCode = undefined;
 });
+
+function useModelsSandbox(): string {
+  sandboxDir = mkdtempSync(join(tmpdir(), "model-runway-models-ids-"));
+  process.env.XDG_CACHE_HOME = join(sandboxDir, "cache");
+  process.env.XDG_CONFIG_HOME = join(sandboxDir, "config");
+  vi.stubEnv("MODEL_RUNWAY_OVERLAYS_DIR", join(sandboxDir, "overlay-dir"));
+  delete process.env.MODEL_RUNWAY_OVERLAYS;
+  return sandboxDir;
+}
+
+function writeSandboxJson(path: string, value: unknown): void {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, JSON.stringify(value, null, 2), "utf8");
+}
 
 function stubProvider(
   id: ProviderId,
@@ -223,5 +248,244 @@ describe("modelsCommand with capabilities.md", () => {
     ]);
     expect(JSON.parse(out).models.length).toBeGreaterThan(0);
     expect(process.exitCode).toBe(1);
+  });
+});
+
+describe("models with effortIds overrides", () => {
+  const writeCatalog = (dir: string): string => {
+    const path = join(dir, "capabilities.md");
+    writeFileSync(
+      path,
+      [
+        "# Model Capabilities Routing Guide (`2026-12`, updated 2026-12-09)",
+        "",
+        "## 3. Active Model Quick Reference",
+        "",
+        "- `anthropic/claude-alpha` | $4 | eff:high | overall:A(140) | sw:A",
+        "- `anthropic/claude-beta` | $8 | eff:high | overall:B(120) | sw:B",
+        "- `anthropic/claude-gamma` | $8 | eff:high | overall:B(120) | sw:B",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    return path;
+  };
+
+  it("shows each measured row under its effort launch ID in ladder order and reports taken IDs unmatched", async () => {
+    const dir = useModelsSandbox();
+    const capabilitiesPath = writeCatalog(dir);
+    writeSandboxJson(join(dir, "config/model-runway/config.json"), {
+      capabilities: {
+        modelOverrides: [
+          {
+            provider: "claude",
+            slug: "anthropic/claude-alpha",
+            effortIds: { medium: "zz-alpha-med", high: "aa-alpha-high" },
+            efforts: [],
+          },
+          {
+            provider: "claude",
+            slug: "anthropic/claude-beta",
+            // zz-alpha-med belongs to alpha's medium effort; gamma's primary id
+            // belongs to beta's low effort. Alpha and beta come first.
+            effortIds: { low: "beta-low", medium: "zz-alpha-med" },
+          },
+          {
+            provider: "claude",
+            slug: "anthropic/claude-gamma",
+            effortIds: { high: "beta-low" },
+          },
+        ],
+      },
+    });
+    const overlayPath = join(dir, "overlay.json");
+    writeSandboxJson(overlayPath, {
+      schemaVersion: 1,
+      name: "effort-id overlay",
+      source: "synthetic",
+      entries: [
+        {
+          slug: "anthropic/claude-alpha",
+          effort: "medium",
+          ratings: { software_eng: { tier: "A", score: 81 } },
+          axisAverageTaskCost: { software_eng: 0.4 },
+        },
+        {
+          slug: "anthropic/claude-alpha",
+          effort: "high",
+          ratings: { software_eng: { tier: "S", score: 91 } },
+          axisAverageTaskCost: { software_eng: 1.2 },
+        },
+        {
+          slug: "anthropic/claude-alpha",
+          effort: "low",
+          ratings: { software_eng: { tier: "C", score: 40 } },
+        },
+        {
+          slug: "anthropic/claude-beta",
+          effort: "medium",
+          ratings: { software_eng: { tier: "A", score: 75 } },
+        },
+        {
+          slug: "anthropic/claude-beta",
+          effort: "low",
+          ratings: { software_eng: { tier: "B", score: 66 } },
+        },
+        {
+          slug: "anthropic/claude-gamma",
+          effort: "high",
+          ratings: { software_eng: { tier: "S", score: 93 } },
+        },
+      ],
+    });
+    PROVIDERS.claude = stubProvider("claude", freshLane("claude", 85));
+
+    const response = JSON.parse(
+      await modelsCommand(
+        [
+          "--provider",
+          "claude",
+          "--capability",
+          "software_eng",
+          "--capabilities",
+          capabilitiesPath,
+          "--overlay",
+          overlayPath,
+          "--full",
+          "--json",
+        ],
+        { binPath: "model-runway" },
+      ),
+    ) as CapabilityModelsResponse & {
+      unmatchedOverlays?: Array<{ slug: string; effort: string }>;
+    };
+
+    const alphaRows = response.models.filter(
+      (m) => m.slug === "anthropic/claude-alpha",
+    );
+    expect(alphaRows.map((m) => [m.id, m.effort])).toEqual([
+      ["claude-alpha", undefined],
+      ["zz-alpha-med", "medium"],
+      ["aa-alpha-high", "high"],
+    ]);
+
+    // Beta keeps `low` (beta-low); its `medium` effort's ID was already taken
+    // by alpha, so beta cannot offer `zz-alpha-med`.
+    const betaRows = response.models.filter(
+      (m) => m.slug === "anthropic/claude-beta",
+    );
+    expect(betaRows.map((m) => [m.id, m.effort])).toEqual([
+      ["claude-beta", undefined],
+      ["beta-low", "low"],
+    ]);
+
+    // Gamma's only effort ID (`beta-low`) was already taken by beta, so gamma's
+    // measured effort is never offered under it.
+    const gammaMeasured = response.models.filter(
+      (m) => m.slug === "anthropic/claude-gamma" && m.effort !== undefined,
+    );
+    expect(gammaMeasured).toEqual([]);
+
+    const allIds = response.models.map((m) => m.id);
+    expect(allIds.filter((id) => id === "zz-alpha-med")).toHaveLength(1);
+    expect(allIds.filter((id) => id === "beta-low")).toHaveLength(1);
+
+    const unmatched = response.unmatchedOverlays ?? [];
+    expect(unmatched).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          slug: "anthropic/claude-alpha",
+          effort: "low",
+        }),
+        expect.objectContaining({
+          slug: "anthropic/claude-beta",
+          effort: "medium",
+        }),
+        expect.objectContaining({
+          slug: "anthropic/claude-gamma",
+          effort: "high",
+        }),
+      ]),
+    );
+    expect(unmatched).toHaveLength(3);
+  });
+
+  it("allows a measured effort to launch under the override's own config.json id (models)", async () => {
+    const dir = useModelsSandbox();
+    const capabilitiesPath = join(dir, "capabilities.md");
+    writeFileSync(
+      capabilitiesPath,
+      [
+        "# Model Capabilities Routing Guide (`2026-12`, updated 2026-12-09)",
+        "",
+        "## 3. Active Model Quick Reference",
+        "",
+        "- `google/gemini-q` | $4 | eff:high | overall:A(140) | sw:A",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeSandboxJson(join(dir, "config/model-runway/config.json"), {
+      capabilities: {
+        modelOverrides: [
+          {
+            provider: "agy",
+            slug: "google/gemini-q",
+            id: "gemini-q-high",
+            efforts: [],
+            effortIds: {
+              medium: "gemini-q-medium",
+              high: "gemini-q-high",
+            },
+          },
+        ],
+      },
+    });
+    const overlayPath = join(dir, "overlay.json");
+    writeSandboxJson(overlayPath, {
+      schemaVersion: 1,
+      name: "shared id overlay",
+      source: "synthetic",
+      entries: [
+        {
+          slug: "google/gemini-q",
+          effort: "medium",
+          ratings: { software_eng: { tier: "A", score: 82 } },
+        },
+        {
+          slug: "google/gemini-q",
+          effort: "high",
+          ratings: { software_eng: { tier: "S", score: 95 } },
+        },
+      ],
+    });
+    PROVIDERS.agy = stubProvider("agy", freshLane("agy", 85));
+
+    const response = JSON.parse(
+      await modelsCommand(
+        [
+          "--provider",
+          "agy",
+          "--capability",
+          "software_eng",
+          "--capabilities",
+          capabilitiesPath,
+          "--overlay",
+          overlayPath,
+          "--full",
+          "--json",
+        ],
+        { binPath: "model-runway" },
+      ),
+    ) as CapabilityModelsResponse & {
+      unmatchedOverlays?: Array<{ slug: string; effort: string }>;
+    };
+
+    expect(response.models.map((m) => [m.id, m.effort, m.tier])).toEqual([
+      ["gemini-q-high", undefined, "A"],
+      ["gemini-q-medium", "medium", "A"],
+      ["gemini-q-high", "high", "S"],
+    ]);
+    expect(response.unmatchedOverlays).toBeUndefined();
   });
 });

@@ -1,5 +1,6 @@
 import {
   authCommand,
+  importBenchmarkCommand,
   modelsCommand,
   quotaCommand,
   rejectCommand,
@@ -17,13 +18,16 @@ export const DESCRIPTION =
   "Report local agent-provider quota windows and select models by capability and headroom.";
 
 export function renderTopHelp(): string {
-  return `usage: model-runway [quota|auth|models|select|release|reservations|reject|rejections] [flags]
+  return `usage: model-runway [quota|auth|models|select|import-benchmark|release|reservations|reject|rejections] [flags]
 
 commands:
   quota (default)   Report local quota windows, pace, and runway
   auth              Inspect local auth sources without printing secrets
   models            Join capabilities.md ratings with live provider quota
   select            Pick a ready model by capability, tier, runway, and cost
+  import-benchmark  Turn local benchmark results into an overlay file:
+                    <file> --format local [--output <file>] [--tier-cutoffs <s,a,b>]
+                    [--min-tasks <n>] [--capabilities <file|url>] [--json]
   release           End a select --reserve hold: <id>, --dispatch <id>, or --all
   reservations      List active select --reserve holds
   reject            Record that an agent refused a model (--provider, --model,
@@ -49,18 +53,68 @@ flags:
                             Minimum capability tier (S highest .. C lowest)
   --capabilities <file|url> Override capabilities.md path or URL
                             (env: MODEL_RUNWAY_CAPABILITIES)
+  --overlay <file>          Load an extra overlay file (models, select; repeatable)
+  --no-overlays             Load no overlays at all (models, select; cannot combine
+                            with --overlay, and gets past an invalid overlay file)
   --sort <tier|score|runway>
   --allow-downgrade
   --allow-stale
   --min-runway <dur>
   --seed <n>
-  --effort <level>          select: fixed effort (none..max) instead of the policy
+  --effort <level>          select: fixed effort (none..max) instead of comparing
   --effort-policy <policy>  select: efficient, balanced, or quality
   --reserve                 select: hold quota on the pick for parallel dispatch
   --dispatch <id>           select: name the hold (implies --reserve)
   --no-discovery            select: skip the agent CLI model-list check
+  --format <name>           import-benchmark: results format (only "local")
+  --output <file>           import-benchmark: write overlay to this path instead of
+                            <overlay dir>/<axis>.json
+  --tier-cutoffs <s,a,b>    import-benchmark: S/A/B score cutoffs (default 85,70,50)
+  --min-tasks <n>           import-benchmark: minimum distinct tasks before a rating
+                            stops being provisional (default 10)
   -h, --help
   -v, --version
+
+overlays and effort comparison (models and select):
+  Overlay files load in order (later overrides same slug/effort/axis):
+    1. *.json in $MODEL_RUNWAY_OVERLAYS_DIR, else <config dir>/overlays (sorted)
+    2. capabilities.overlays in config.json
+    3. $MODEL_RUNWAY_OVERLAYS (comma- or path-delimited list of files)
+    4. each --overlay <file> flag
+  An invalid overlay file fails models and select with VALIDATION_ERROR; pass
+  --no-overlays to skip all overlays. models lists the published row plus one row
+  per measured effort, and models and select both report loaded overlays.
+
+  With overlays and neither --effort/--effort-policy nor selection.effortPolicy in
+  config.json, select compares each measured effort (plus the published rating
+  unless its effort was measured) and keeps the cheaper effort at the tier.
+  Setting effortPolicy in config.json (even "balanced") turns that comparison off:
+  select uses the measured rating at the policy target effort, else the published
+  rating, else the nearest measured effort on an axis with no published rating.
+  --effort uses the rating at the launch effort or the published rating; a model
+  with measured efforts but no usable rating on the axis is excluded with cause
+  not_measured. Within each compared set, cost is task cost only when every
+  candidate has one, otherwise blended price when any candidate has one (task cost
+  if none has blended price, else none).
+  Per-effort launch IDs: set capabilities.modelOverrides[].effortIds in config.json
+  (e.g. { "id": "base-id", "effortIds": { "medium": "m-id", "high": "h-id" } }).
+
+import-benchmark (only --format local):
+  Input JSON: { "schemaVersion": 1, "axis": "demo_axis", "runId": "run-1",
+    "results": [{ "model": "lab/model:effort", "taskId": "t1", "passed": true,
+                  "score": 0.9, "costUsd": 0.1 }] }
+  Score is 100 * mean of score (1 or 0 from passed when score is absent), rounded
+  to 2 decimals. Task cost is written only when every result has costUsd (mean,
+  6 decimals). Tiers use cutoffs 85,70,50 (S,A,B; else C). Ratings covering fewer
+  than --min-tasks (default 10) distinct taskIds are marked provisional. Re-import
+  replaces the same slug/effort/axis in <overlay dir>/<axis>.json and keeps the rest.
+  A custom --output outside the overlay directory (or with a hidden or non-.json
+  name) must be passed with --overlay or listed in capabilities.overlays.
+  Example overlay file (loaded from the overlay directory or via --overlay):
+  { "schemaVersion": 1, "name": "My overlay", "source": "local:example",
+    "entries": [{ "slug": "lab/model", "effort": "medium",
+                  "ratings": { "demo_axis": { "tier": "A", "score": 82 } },
+                  "axisAverageTaskCost": { "demo_axis": 0.25 } }] }
 
 custom providers:
   Drop JSON manifests into ~/.config/model-runway/providers/ (or $MODEL_RUNWAY_PROVIDERS_DIR).
@@ -75,6 +129,7 @@ examples:
   model-runway models --capability software_eng --tier A --sort tier
   model-runway select --capability software_eng --tier A --json
   model-runway select --capability architecture --tier S --dispatch task-42 --json
+  model-runway import-benchmark results.json --format local --json
   model-runway release --dispatch task-42
 `;
 }
@@ -93,6 +148,7 @@ const COMMANDS = new Set([
   "auth",
   "models",
   "select",
+  "import-benchmark",
   "release",
   "reservations",
   "reject",
@@ -146,6 +202,9 @@ export async function main(options: MainOptions = {}): Promise<void> {
         break;
       case "select":
         output = await selectCommand(rest, context);
+        break;
+      case "import-benchmark":
+        output = await importBenchmarkCommand(rest, context);
         break;
       case "release":
         output = releaseCommand(rest);
@@ -228,11 +287,16 @@ const VALUE_TAKING_FLAGS = new Set([
   "--tier",
   "--min-tier",
   "--capabilities",
+  "--overlay",
   "--min-runway",
   "--seed",
   "--effort",
   "--effort-policy",
   "--dispatch",
+  "--format",
+  "--output",
+  "--tier-cutoffs",
+  "--min-tasks",
   "--model",
   "--message",
   "--from-output",

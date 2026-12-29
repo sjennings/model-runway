@@ -1,3 +1,4 @@
+import type { BenchmarkImportResult } from "./benchmark-import.js";
 import { quotaHelpLines } from "./advice.js";
 import { formatTier } from "./capabilities.js";
 import { accountColumns } from "./providers/accounts.js";
@@ -653,7 +654,7 @@ function capabilityModelRow(
     label: model.label,
     ...(withCapability ? { capability: model.capability } : {}),
     tier: formatTier(model.tier, model.provisional),
-    score: model.score ?? model.overallScore,
+    score: model.score ?? model.overallScore ?? UNKNOWN,
     ...(hasPrice
       ? {
           price:
@@ -727,9 +728,13 @@ export function renderCapabilityModelsToon(
   const hasPrice = response.models.some(
     (model) => model.blendedPrice !== undefined,
   );
-  const models = response.models.map((model) =>
-    capabilityModelRow(model, hasCost, hasPrice, true),
+  const hasMeasuredEffort = response.models.some(
+    (model) => model.effort !== undefined,
   );
+  const models = response.models.map((model) => ({
+    ...capabilityModelRow(model, hasCost, hasPrice, true),
+    ...(hasMeasuredEffort ? { effort: model.effort ?? UNKNOWN } : {}),
+  }));
   const blocks = [
     encode({
       bin: collapseHome(binPath),
@@ -745,8 +750,22 @@ export function renderCapabilityModelsToon(
     encode({ models }),
   ];
   if (response.sort) blocks.push(encode({ sort: response.sort }));
+  if (response.overlays?.length) {
+    blocks.push(encode({ overlays: response.overlays }));
+  }
   if (response.unmatchedWindowIds?.length) {
     blocks.push(encode({ unmatchedWindowIds: response.unmatchedWindowIds }));
+  }
+  if (response.unmatchedOverlays?.length) {
+    blocks.push(
+      encode({
+        unmatchedOverlays: response.unmatchedOverlays.map((entry) => ({
+          slug: entry.slug,
+          effort: entry.effort,
+          ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
+        })),
+      }),
+    );
   }
   if (full) {
     const evidence = capabilityEvidenceRows(
@@ -763,6 +782,47 @@ export function renderCapabilityModelsToon(
         : "Default model order is deterministic and non-preferential (provider, then id)",
       `Run \`model-runway models --capability ${response.capability} --sort tier\`, \`--sort score\`, or \`--sort runway\` for explicit ordering`,
       `Run \`model-runway models --capability ${response.capability} --json\` for structured capability and quota evidence`,
+    ]),
+  );
+  return blocks.join("\n");
+}
+
+export function renderBenchmarkImportToon(
+  response: BenchmarkImportResult,
+  binPath: string,
+): string {
+  const models = response.models.map((model) => ({
+    slug: model.slug,
+    effort: model.effort,
+    tier: model.tier,
+    score: model.score,
+    ...(model.taskCostUsd !== undefined
+      ? { taskCostUsd: model.taskCostUsd }
+      : {}),
+    distinctTasks: model.distinctTasks,
+    provisional: model.provisional,
+  }));
+  const blocks = [
+    encode({
+      bin: collapseHome(binPath),
+      description: "Imported local benchmark results into an overlay",
+      file: response.file,
+      axis: response.axis,
+      name: response.name,
+      source: response.source,
+      updated: response.updated,
+    }),
+    encode({ models }),
+  ];
+  if (response.note !== undefined) {
+    blocks.push(encode({ note: response.note }));
+  }
+  blocks.push(
+    renderHelp([
+      `Overlay axis: ${response.axis}. Run \`model-runway models --capability ${response.axis}\` to inspect measured rows.`,
+      response.note !== undefined
+        ? response.note
+        : "Loaded automatically from the overlay directory by models and select (unless --no-overlays is passed).",
     ]),
   );
   return blocks.join("\n");
@@ -822,6 +882,9 @@ export function renderSelectToon(
     encode({ pool: response.pool.map(selectRow) }),
     encode({ fallbacks: response.fallbacks.map(selectRow) }),
   ];
+  if (response.overlays?.length) {
+    blocks.push(encode({ overlays: response.overlays }));
+  }
   if (response.reservation) {
     const reservation = response.reservation;
     blocks.push(
@@ -858,12 +921,16 @@ export function renderSelectToon(
     const withAccount = response.excluded.some(
       (row) => row.accountKey !== undefined,
     );
+    const withEffort = response.excluded.some(
+      (row) => row.effort !== undefined && row.effort !== null,
+    );
     blocks.push(
       encode({
         excluded: response.excluded.map((row) => ({
           provider: row.provider,
           ...(withAccount ? { accountKey: row.accountKey ?? NONE } : {}),
           id: row.id,
+          ...(withEffort ? { effort: row.effort ?? UNKNOWN } : {}),
           cause: row.cause,
           ...(row.reason !== undefined ? { reason: row.reason } : {}),
         })),
