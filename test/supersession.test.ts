@@ -308,6 +308,132 @@ describe("parseModelFamilyVersion", () => {
   });
 });
 
+describe("review regressions", () => {
+  it("keeps cyclic highest dates current and points lower versions to a current model in every order", () => {
+    const entries = ["0101", "0501", "0901"].map((date) =>
+      resolvedStub("claude", `lab/m-5-${date}`),
+    );
+    const old = resolvedStub("claude", "lab/m-4");
+    for (const order of [
+      entries,
+      [...entries].reverse(),
+      [entries[1]!, entries[2]!, entries[0]!],
+    ]) {
+      const result = computeSupersededBy([old, ...order]);
+      for (const entry of entries) expect(result.has(entry)).toBe(false);
+      expect(entries.map((entry) => entry.slug)).toContain(result.get(old));
+    }
+  });
+
+  it("keeps mixed-format cycle pointers current regardless of input order", () => {
+    const entries = ["20250101", "0501", "2025-09-01", "2024-01-01"].map(
+      (date) => resolvedStub("claude", `lab/m-5-${date}`),
+    );
+    for (const order of [
+      entries,
+      [...entries].reverse(),
+      [entries[2]!, entries[0]!, entries[3]!, entries[1]!],
+    ]) {
+      const result = computeSupersededBy(order);
+      for (const target of result.values()) {
+        const targetEntry = entries.find((entry) => entry.slug === target)!;
+        expect(result.has(targetEntry)).toBe(false);
+      }
+      expect(result.size).toBeLessThan(entries.length);
+    }
+  });
+
+  it("keeps pre-claim supersession when an unrelated current model takes the newest launch ID", () => {
+    const catalog = miniCatalog([
+      "- `lab/other-1` | $1 | overall:A(140) | sw:A",
+      "- `lab/orbit-4` | $1 | overall:S(160) | sw:S",
+      "- `lab/orbit-5` | $9 | overall:A(140) | sw:A",
+    ]);
+    const manifests = [manifest("claude", { labs: ["lab"] })];
+    const resolved = resolveProviderCapabilityModels(catalog, manifests, {
+      modelOverrides: [
+        { provider: "claude", slug: "lab/orbit-5", id: "other-1" },
+      ],
+    });
+    expect(resolved.map((entry) => entry.slug)).toEqual([
+      "lab/other-1",
+      "lab/orbit-4",
+    ]);
+    expect(computeSupersededBy(resolved).get(resolved[1]!)).toBe("lab/orbit-5");
+  });
+
+  it("accepts leap days only in valid years and compares mixed formats", () => {
+    for (const date of ["0229", "20240229", "2024-02-29", "20000229"]) {
+      expect(parseModelFamilyVersion(`lab/m-5-${date}`).releaseDate).toBe(date);
+    }
+    for (const date of ["20230229", "19000229", "2023-02-29"]) {
+      expect(
+        parseModelFamilyVersion(`lab/m-5-${date}`).releaseDate,
+      ).toBeUndefined();
+    }
+    expect(compareReleaseDates("0301", "0229")).toBeGreaterThan(0);
+    expect(compareReleaseDates("0229", "2024-02-28")).toBeGreaterThan(0);
+    expect(compareReleaseDates("20250228", "20240229")).toBeGreaterThan(0);
+  });
+
+  it.each([false, true])(
+    "current model wins launch collisions in either catalog order (efforts=%s)",
+    (efforts) => {
+      for (const reverse of [false, true]) {
+        const lines = [
+          "- `lab/orbit-4` | $1 | eff:high | overall:S(160) | sw:S",
+          "- `lab/orbit-5` | $9 | eff:high | overall:A(140) | sw:A",
+        ];
+        const catalog = miniCatalog(reverse ? lines.reverse() : lines);
+        const manifests = [manifest("claude", { labs: ["lab"] })];
+        const overrides = efforts
+          ? [
+              {
+                provider: "claude" as const,
+                slug: "lab/orbit-4",
+                effortIds: { high: "shared" },
+              },
+              {
+                provider: "claude" as const,
+                slug: "lab/orbit-5",
+                effortIds: { high: "shared" },
+              },
+            ]
+          : [
+              {
+                provider: "claude" as const,
+                slug: "lab/orbit-4",
+                id: "orbit-5",
+              },
+            ];
+        const resolved = resolveProviderCapabilityModels(catalog, manifests, {
+          modelOverrides: overrides,
+        });
+        expect(resolved.map((entry) => entry.slug)).toEqual(["lab/orbit-5"]);
+        const options = {
+          capability: "software_eng" as const,
+          manifests,
+          resolvedModels: resolved,
+        };
+        expect(
+          createCapabilityModelsResponse(
+            quota(lane("claude")),
+            catalog,
+            options,
+          ).models.map((m) => m.slug),
+        ).toEqual(["lab/orbit-5"]);
+        expect(
+          selectModel(quota(lane("claude")), catalog, {
+            ...options,
+            minTier: "C",
+            seed: 1,
+          }).selected?.slug,
+        ).toBe("lab/orbit-5");
+      }
+    },
+  );
+});
+
 describe("computeSupersededBy", () => {
   it("compares versions numerically (5.10 > 5.9)", () => {
     const a = resolvedStub("claude", "lab/m-5.9");
@@ -1122,6 +1248,98 @@ describe("models and select commands with supersession", () => {
     });
     expect(downOut.downgraded).toBe(true);
   });
+
+  it.each([false, true])(
+    "resolves collision consistently in models and select commands (efforts=%s)",
+    async (efforts) => {
+      for (const reverse of [false, true]) {
+        const dir = useSandbox();
+        const capPath = join(dir, "capabilities.md");
+        const lines = [
+          "- `anthropic/claude-quartz-5` | $2 | eff:high | overall:S(165) | sw:S",
+          "- `anthropic/claude-quartz-6` | $8 | eff:high | overall:A(140) | sw:A",
+        ];
+        writeFileSync(
+          capPath,
+          [
+            "# Model Capabilities Routing Guide (`2026-12`, updated 2026-12-09)",
+            "## 3. Active Model Quick Reference",
+            ...(reverse ? lines.reverse() : lines),
+          ].join("\n"),
+        );
+        const modelOverrides = efforts
+          ? [
+              {
+                provider: "claude",
+                slug: "anthropic/claude-quartz-5",
+                effortIds: { high: "shared" },
+              },
+              {
+                provider: "claude",
+                slug: "anthropic/claude-quartz-6",
+                effortIds: { high: "shared" },
+              },
+            ]
+          : [
+              {
+                provider: "claude",
+                slug: "anthropic/claude-quartz-5",
+                id: "claude-quartz-6",
+              },
+            ];
+        writeJson(join(dir, "config/model-runway/config.json"), {
+          capabilities: { modelOverrides },
+        });
+        const overlay = join(dir, "overlay.json");
+        writeJson(overlay, {
+          schemaVersion: 1,
+          name: "synthetic",
+          source: "test",
+          entries: [
+            {
+              slug: "anthropic/claude-quartz-5",
+              effort: "high",
+              ratings: { software_eng: { tier: "S", score: 180 } },
+            },
+          ],
+        });
+        PROVIDERS.claude = stubProvider("claude", lane("claude"));
+        const args = [
+          "--provider",
+          "claude",
+          "--capabilities",
+          capPath,
+          "--capability",
+          "software_eng",
+          "--overlay",
+          overlay,
+          "--full",
+          "--json",
+        ];
+        const models = JSON.parse(
+          await modelsCommand(args, { binPath: "model-runway" }),
+        );
+        expect(models.models.map((m: CapabilityModelRecord) => m.slug)).toEqual(
+          ["anthropic/claude-quartz-6"],
+        );
+        expect(models.unmatchedOverlays).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ slug: "anthropic/claude-quartz-5" }),
+          ]),
+        );
+        const selected = JSON.parse(
+          await selectCommand([...args, "--tier", "C"], {
+            binPath: "model-runway",
+          }),
+        ) as SelectResponse;
+        expect(selected.selected).toMatchObject({
+          slug: "anthropic/claude-quartz-6",
+          tier: "A",
+        });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("rejects --tier F through the commands", async () => {
     await expect(

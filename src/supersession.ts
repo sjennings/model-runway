@@ -16,9 +16,25 @@ export type ModelFamilyVersion = {
 
 type DateParts = { year?: number; month: number; day: number };
 
-function isValidMonthDay(month: number, day: number): boolean {
+// Preserve the pre-deduplication provider result for resolved entries.
+const resolvedSupersession = new WeakMap<
+  ResolvedCapabilityModel,
+  string | null
+>();
+
+export function rememberResolvedSupersession(
+  entry: ResolvedCapabilityModel,
+  supersededBy: string | undefined,
+): void {
+  resolvedSupersession.set(entry, supersededBy ?? null);
+}
+
+function isValidMonthDay(month: number, day: number, year?: number): boolean {
   if (month < 1 || month > 12 || day < 1) return false;
-  return day <= DAYS_IN_MONTH[month - 1]!;
+  const leap =
+    year === undefined ||
+    (year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0));
+  return day <= DAYS_IN_MONTH[month - 1]! + (month === 2 && leap ? 1 : 0);
 }
 
 function dayOfYear(parts: { month: number; day: number }): number {
@@ -37,18 +53,18 @@ function parseDateParts(value: string): DateParts | undefined {
     const year = Number(full[1]);
     const month = Number(full[2]);
     const day = Number(full[3]);
-    if (year < 1 || !isValidMonthDay(month, day)) return undefined;
+    if (year < 1 || !isValidMonthDay(month, day, year)) return undefined;
     return { year, month, day };
   }
   return undefined;
 }
 
 const DAYS_BEFORE_MONTH = [
-  0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334,
+  0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335,
 ];
 const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-/** Half a 365-day year; strictly smaller forward delta wins on the circle. */
-const HALF_YEAR_DAYS = 182.5;
+/** Use a leap-year circle so February 29 has its own ordinal. */
+const YEAR_DAYS = 366;
 
 /** Numeric version comparison (`5.10` > `5.9`, `5` == `5.0`). */
 export function compareModelVersions(
@@ -76,9 +92,10 @@ export function compareReleaseDates(left: string, right: string): number {
       leftParts.day - rightParts.day
     );
   }
-  const delta = (dayOfYear(leftParts) - dayOfYear(rightParts) + 365) % 365;
-  if (delta === 0) return 0;
-  return delta < HALF_YEAR_DAYS ? 1 : -1;
+  const delta =
+    (dayOfYear(leftParts) - dayOfYear(rightParts) + YEAR_DAYS) % YEAR_DAYS;
+  if (delta === 0 || delta === YEAR_DAYS / 2) return 0;
+  return delta < YEAR_DAYS / 2 ? 1 : -1;
 }
 
 /**
@@ -222,32 +239,48 @@ export function computeSupersededBy(
     if (!parsed.version) continue;
     const key = keyFor(entry.provider, entry.slug, parsed.family);
     const pool = catalogPoolByKey.get(key) ?? [];
-    const newer = pool.filter(
+    if (pool.length === 0) continue;
+    const highest = pool.reduce(
+      (best, candidate) =>
+        compareModelVersions(candidate.parsed.version!, best) > 0
+          ? candidate.parsed.version!
+          : best,
+      pool[0]!.parsed.version!,
+    );
+    const top = pool.filter(
+      (candidate) =>
+        compareModelVersions(candidate.parsed.version!, highest) === 0,
+    );
+    const unbeaten = top.filter(
+      (candidate) =>
+        !top.some(
+          (other) =>
+            other.entry.slug !== candidate.entry.slug &&
+            isStrictlyNewer(other.parsed, candidate.parsed),
+        ),
+    );
+    const current = unbeaten.length > 0 ? unbeaten : top;
+    const newer = current.filter(
       (candidate) =>
         candidate.entry.slug !== entry.slug &&
         isStrictlyNewer(candidate.parsed, parsed),
     );
-    if (newer.length === 0) continue;
-    newer.sort((left, right) => {
-      const byVersion = compareModelVersions(
-        right.parsed.version!,
-        left.parsed.version!,
-      );
-      if (byVersion !== 0) return byVersion;
-      if (left.parsed.releaseDate && right.parsed.releaseDate) {
-        const byDate = compareReleaseDates(
-          right.parsed.releaseDate,
-          left.parsed.releaseDate,
-        );
-        if (byDate !== 0) return byDate;
-      }
-      return left.entry.slug < right.entry.slug
-        ? -1
-        : left.entry.slug > right.entry.slug
-          ? 1
-          : 0;
-    });
-    supersededBy.set(entry, newer[0]!.entry.slug);
+    // If dates at the highest version form a cycle, none of them is demoted.
+    if (
+      unbeaten.length === 0 &&
+      compareModelVersions(parsed.version, highest) === 0
+    )
+      continue;
+    newer.sort((a, b) =>
+      a.entry.slug < b.entry.slug ? -1 : a.entry.slug > b.entry.slug ? 1 : 0,
+    );
+    if (newer.length > 0) supersededBy.set(entry, newer[0]!.entry.slug);
+  }
+  for (const entry of resolvedModels) {
+    if (!resolvedSupersession.has(entry)) continue;
+    const remembered = resolvedSupersession.get(entry);
+    if (remembered) supersededBy.set(entry, remembered);
+    else supersededBy.delete(entry);
   }
   return supersededBy;
 }

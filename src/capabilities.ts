@@ -7,7 +7,10 @@ import type {
 } from "./config.js";
 import { orderEfforts, parseEffort, type Effort } from "./effort.js";
 import { CliError } from "./errors.js";
-import { computeSupersededBy } from "./supersession.js";
+import {
+  computeSupersededBy,
+  rememberResolvedSupersession,
+} from "./supersession.js";
 import {
   ensurePrivateParent,
   readUntracedJsonFile,
@@ -748,7 +751,7 @@ export function resolveProviderCapabilityModels(
     const slugs = new Set(mapping?.slugs ?? []);
     const idFormat = mapping?.idFormat ?? "model";
     const rules = mapping?.modelRules ?? [];
-    const seenIds = new Set<string>();
+    const candidates: ResolvedCapabilityModel[] = [];
 
     for (const capModel of catalog.models) {
       const override = providerOverrides?.get(capModel.slug);
@@ -764,14 +767,6 @@ export function resolveProviderCapabilityModels(
         override?.id ??
         rule?.id ??
         (idFormat === "slug" ? capModel.slug : capModel.model);
-      // With `effortIds`, the base `id` is never launched by itself: only the
-      // effort launch IDs are claimed and checked. An effort may use `id` itself.
-      const hasEffortIds = override?.effortIds !== undefined;
-      if (!hasEffortIds) {
-        if (seenIds.has(id)) continue;
-        seenIds.add(id);
-      }
-
       const label = override?.label ?? id;
       const scope = override?.scope ?? rule?.scope ?? mapping?.defaultScope;
       const windowIds = override?.windowIds ?? rule?.windowIds;
@@ -793,7 +788,6 @@ export function resolveProviderCapabilityModels(
           const launchId = override.effortIds[effort];
           if (
             launchId === undefined ||
-            seenIds.has(launchId) ||
             Object.values(effortIds).includes(launchId)
           ) {
             continue;
@@ -802,12 +796,9 @@ export function resolveProviderCapabilityModels(
           efforts.push(effort);
         }
         if (efforts.length === 0) continue;
-        for (const launchId of Object.values(effortIds)) {
-          seenIds.add(launchId);
-        }
       }
 
-      resolved.push({
+      candidates.push({
         provider: manifest.id,
         id,
         label,
@@ -825,6 +816,41 @@ export function resolveProviderCapabilityModels(
         ...(efforts !== undefined ? { efforts } : {}),
         ...(effortIds !== undefined ? { effortIds } : {}),
       });
+    }
+
+    const superseded = computeSupersededBy(candidates);
+    const seenIds = new Set<string>();
+    const retained = new Map<
+      ResolvedCapabilityModel,
+      ResolvedCapabilityModel
+    >();
+    for (const entry of [
+      ...candidates.filter((item) => !superseded.has(item)),
+      ...candidates.filter((item) => superseded.has(item)),
+    ]) {
+      if (!entry.effortIds) {
+        if (seenIds.has(entry.id)) continue;
+        seenIds.add(entry.id);
+        retained.set(entry, entry);
+        continue;
+      }
+      const effortIds: Partial<Record<Effort, string>> = {};
+      const efforts: Effort[] = [];
+      for (const effort of entry.efforts ?? []) {
+        const id = entry.effortIds[effort];
+        if (id === undefined || seenIds.has(id)) continue;
+        effortIds[effort] = id;
+        efforts.push(effort);
+        seenIds.add(id);
+      }
+      if (efforts.length) retained.set(entry, { ...entry, efforts, effortIds });
+    }
+    for (const entry of candidates) {
+      const kept = retained.get(entry);
+      if (kept) {
+        rememberResolvedSupersession(kept, superseded.get(entry));
+        resolved.push(kept);
+      }
     }
   }
 
